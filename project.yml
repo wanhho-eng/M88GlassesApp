@@ -1,0 +1,24 @@
+name: M88GlassesApp
+options:
+  bundleIdPrefix: com.m88glasses
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  M88GlassesApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    info:
+      path: Sources/Info.plist
+      properties:
+        CFBundleDisplayName: M88 진단앱
+        UILaunchScreen: {}
+        NSBluetoothAlwaysUsageDescription: "M88 스마트 안경과 블루투스(BLE)로 연결하고 통신을 진단하기 위해 필요합니다."
+        NSBluetoothPeripheralUsageDescription: "M88 스마트 안경과 블루투스(BLE)로 연결하기 위해 필요합니다."
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.m88glasses.app
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        GENERATE_INFOPLIST_FILE: NO

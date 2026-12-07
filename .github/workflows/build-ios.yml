@@ -1,0 +1,43 @@
+name: Build Unsigned iOS IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - name: 1. 코드 가져오기
+        uses: actions/checkout@v4
+
+      - name: 2. XcodeGen 설치 및 프로젝트 생성
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: 3. 서명 없이 iOS 앱 빌드 (Sideloadly용)
+        run: |
+          xcodebuild \
+            -project M88GlassesApp.xcodeproj \
+            -scheme M88GlassesApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: 4. .ipa 파일로 패키징
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/*.app Payload/
+          zip -r M88GlassesApp.ipa Payload
+
+      - name: 5. 완성된 .ipa 파일 업로드
+        uses: actions/upload-artifact@v4
+        with:
+          name: M88GlassesApp-IPA
+          path: M88GlassesApp.ipa

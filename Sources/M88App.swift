@@ -132,6 +132,10 @@ final class BLEManager:
 
     @Published var photoDiagnosticMode = true
     @Published var diagnosticFileError = ""
+    @Published private(set) var storedMediaFileCount: UInt32?
+    @Published private(set) var canQueryMediaFiles = false
+    @Published private(set) var isQueryingMediaFiles = false
+    @Published private(set) var mediaFileQueryText = "안경 연결 후 파일 수를 확인할 수 있습니다."
 
     let diagnosticLogURL: URL
 
@@ -141,6 +145,9 @@ final class BLEManager:
     private var discoveredMap: [UUID: DiscoveredDevice] = [:]
     private var connectedAt: Date?
     private var pendingPeripheral: CBPeripheral?
+    private var mediaControlCharacteristic: CBCharacteristic?
+    private var mediaNotificationsReady = false
+    private var mediaFileQueryTimeout: DispatchWorkItem?
 
     private var logHandle: FileHandle?
     private var logBytes = 0
@@ -237,6 +244,84 @@ final class BLEManager:
 
     func markDiagnosticEvent() {
         log("===== 사용자가 촬영 시험 시각을 표시했습니다 =====")
+    }
+
+    // WheatAi 1.0.35 SDK의 getMediaFileState: 33F3에 54 05 + 18개의 00.
+    // 파일 개수 조회만 수행하며 촬영·삭제·다운로드 완료 명령은 보내지 않습니다.
+    func queryStoredMediaFiles() {
+        guard !isQueryingMediaFiles else { return }
+        guard canQueryMediaFiles,
+              let peripheral = connectedPeripheral,
+              peripheral.state == .connected,
+              let characteristic = mediaControlCharacteristic,
+              characteristic.properties.contains(.write) else {
+            mediaFileQueryText = "M88 BLE 연결과 알림 준비를 먼저 확인해 주세요."
+            return
+        }
+
+        let payload = Data([UInt8(0x54), UInt8(0x05)]
+                           + Array(repeating: UInt8(0), count: 18))
+        guard peripheral.maximumWriteValueLength(for: .withResponse) >= payload.count else {
+            mediaFileQueryText = "20바이트 조회 명령을 보낼 수 없는 연결입니다."
+            log(mediaFileQueryText)
+            return
+        }
+
+        mediaFileQueryTimeout?.cancel()
+        isQueryingMediaFiles = true
+        mediaFileQueryText = "조회 명령을 보내고 안경의 응답을 기다립니다."
+        log("===== 저장 파일 수 조회 시작 =====")
+        log("TX 33F3, 20B: "
+            + payload.map { String(format: "%02X", $0) }.joined(separator: " "))
+
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isQueryingMediaFiles else { return }
+            self.finishMediaFileQuery("조회 응답 대기 시간이 지났습니다. 진단 로그를 공유해 주세요.")
+        }
+        mediaFileQueryTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: timeout)
+        peripheral.writeValue(payload, for: characteristic, type: .withResponse)
+    }
+
+    private func finishMediaFileQuery(_ message: String) {
+        mediaFileQueryTimeout?.cancel()
+        mediaFileQueryTimeout = nil
+        isQueryingMediaFiles = false
+        mediaFileQueryText = message
+        log(message)
+    }
+
+    private func resetMediaFileQuery() {
+        mediaFileQueryTimeout?.cancel()
+        mediaFileQueryTimeout = nil
+        mediaControlCharacteristic = nil
+        mediaNotificationsReady = false
+        canQueryMediaFiles = false
+        isQueryingMediaFiles = false
+        storedMediaFileCount = nil
+        mediaFileQueryText = "안경 연결 후 파일 수를 확인할 수 있습니다."
+    }
+
+    private func consumeMediaFileStatus(_ data: Data) -> Bool {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 2, bytes[0] == 0x54, bytes[1] == 0x06 else {
+            return false
+        }
+        guard bytes.count >= 6 else {
+            log("저장 파일 수 알림 길이 부족: \(bytes.count)B")
+            return true
+        }
+        let count = UInt32(bytes[2])
+            | (UInt32(bytes[3]) << 8)
+            | (UInt32(bytes[4]) << 16)
+            | (UInt32(bytes[5]) << 24)
+        storedMediaFileCount = count
+        if isQueryingMediaFiles {
+            finishMediaFileQuery("조회 후 파일 수 알림 수신: \(count)개")
+        } else {
+            log("저장 파일 수 알림: \(count)개 (사진·영상·녹음 등을 포함할 수 있습니다.)")
+        }
+        return true
     }
 
     func startScan() {
@@ -409,6 +494,7 @@ final class BLEManager:
         _ central: CBCentralManager,
         didConnect peripheral: CBPeripheral
     ) {
+        resetMediaFileQuery()
         pendingPeripheral = nil
         isConnecting = false
 
@@ -447,6 +533,10 @@ final class BLEManager:
         didDisconnectPeripheral peripheral: CBPeripheral,
         error: Error?
     ) {
+        if isQueryingMediaFiles {
+            finishMediaFileQuery("안경 연결이 해제되어 파일 조회를 중단했습니다.")
+        }
+        resetMediaFileQuery()
         pendingPeripheral = nil
         isConnecting = false
         connectedAt = nil
@@ -518,6 +608,12 @@ final class BLEManager:
         }
 
         for characteristic in characteristics {
+            if service.uuid == CBUUID(string: "56FF"),
+               characteristic.uuid == CBUUID(string: "33F3"),
+               characteristic.properties.contains(.write) {
+                mediaControlCharacteristic = characteristic
+                canQueryMediaFiles = mediaNotificationsReady
+            }
             var properties: [String] = []
 
             if characteristic.properties.contains(.read) {
@@ -583,6 +679,31 @@ final class BLEManager:
             + "\(characteristic.isNotifying), 오류 "
             + (error?.localizedDescription ?? "없음")
         )
+        if characteristic.uuid == CBUUID(string: "33F4"),
+           characteristic.service?.uuid == CBUUID(string: "56FF") {
+            mediaNotificationsReady = error == nil && characteristic.isNotifying
+            canQueryMediaFiles = mediaNotificationsReady && mediaControlCharacteristic != nil
+            if !mediaNotificationsReady && isQueryingMediaFiles {
+                finishMediaFileQuery("안경 알림 수신이 중단되어 파일 조회를 중단했습니다.")
+            }
+        }
+    }
+
+    func peripheral(
+        _ peripheral: CBPeripheral,
+        didWriteValueFor characteristic: CBCharacteristic,
+        error: Error?
+    ) {
+        guard peripheral.identifier == connectedPeripheral?.identifier,
+              characteristic.uuid == CBUUID(string: "33F3") else { return }
+        if let error = error {
+            log("TX ACK 33F3 오류: \(error.localizedDescription)")
+            if isQueryingMediaFiles {
+                finishMediaFileQuery("파일 수 조회 명령 쓰기에 실패했습니다.")
+            }
+        } else {
+            log("TX ACK 33F3: 오류 없음 (파일 수 응답과 별도입니다.)")
+        }
     }
 
     func peripheral(
@@ -612,6 +733,12 @@ final class BLEManager:
         }.joined(separator: " ")
 
         log("RX \(uuid), \(data.count)B: \(fullHex)")
+
+        // 54 06은 파일 개수 상태입니다. 음성 호출 버튼으로 취급하지 않습니다.
+        if peripheral.identifier == connectedPeripheral?.identifier,
+           uuid == "33F4", consumeMediaFileStatus(data) {
+            return
+        }
 
         // 진단 모드에서는 전체 데이터를 기록한 뒤 종료합니다.
         // 미확인 촬영·초기화·파일 전송 명령은 보내지 않습니다.
@@ -1340,18 +1467,19 @@ struct ContentView: View {
                     }
 
                     diagnosticSection
+                    mediaFileQuerySection
                     audioTestSection
                     apiSection
                     assistantSection
                 }
                 .padding()
             }
-            .navigationTitle("M88 · 사진·음성 진단 2")
+            .navigationTitle("M88 · 파일 조회 진단 3")
             .onAppear {
                 assistant.onDiagnosticLog = { message in
                     ble.log("AUDIO " + message)
                 }
-                ble.log("사진·음성 진단 2 · Headset 안경 오디오 지원")
+                ble.log("파일 조회 진단 3 · Headset 안경 오디오 지원 유지")
                 ble.onButtonPressed = {
                     assistant.toggleListening(
                         apiKey: apiKey,
@@ -1529,6 +1657,39 @@ struct ContentView: View {
         .background(
             Color(.secondarySystemBackground)
         )
+        .cornerRadius(12)
+    }
+
+    private var mediaFileQuerySection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("사진 전송 진단").font(.headline)
+            Text("제조사 규격에 따른 저장 파일 수 조회를 시험합니다.")
+                .font(.caption).foregroundColor(.secondary)
+            if let count = ble.storedMediaFileCount {
+                Text("안경 저장 파일: \(count)개")
+                    .font(.headline)
+            } else {
+                Text("안경 저장 파일: 아직 확인되지 않음")
+                    .font(.subheadline)
+            }
+            Button(ble.isQueryingMediaFiles ? "응답 기다리는 중…" : "안경 파일 수 확인") {
+                ble.queryStoredMediaFiles()
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!ble.canQueryMediaFiles
+                      || ble.isQueryingMediaFiles
+                      || assistant.status != .idle)
+            Text(ble.mediaFileQueryText).font(.caption)
+                .textSelection(.enabled)
+            Text("개수에는 사진·영상·녹음이 함께 포함될 수 있습니다.")
+                .font(.caption).foregroundColor(.secondary)
+            ShareLink(item: ble.diagnosticLogURL) {
+                Label("진단 로그 파일 공유", systemImage: "square.and.arrow.up")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding()
+        .background(Color(.secondarySystemBackground))
         .cornerRadius(12)
     }
 

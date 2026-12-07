@@ -14,8 +14,8 @@ targets:
       properties:
         CFBundleDisplayName: M88 진단앱
         UILaunchScreen: {}
-        NSBluetoothAlwaysUsageDescription: "M88 스마트 안경과 블루투스(BLE)로 연결하고 통신을 진단하기 위해 필요합니다."
-        NSBluetoothPeripheralUsageDescription: "M88 스마트 안경과 블루투스(BLE)로 연결하기 위해 필요합니다."
+        NSMicrophoneUsageDescription: "AI 비서에게 음성으로 질문하기 위해 마이크 권한이 필요합니다."
+        NSSpeechRecognitionUsageDescription: "음성을 텍스트로 변환하기 위해 음성 인식 권한이 필요합니다."
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.m88glasses.app

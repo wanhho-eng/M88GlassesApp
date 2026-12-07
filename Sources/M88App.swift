@@ -1,5 +1,7 @@
 import SwiftUI
 import CoreBluetooth
+import Speech
+import AVFoundation
 
 @main
 struct M88GlassesApp: App {
@@ -17,25 +19,19 @@ struct DiscoveredDevice: Identifiable {
     let rssi: Int
 }
 
-enum WriteTarget: String, CaseIterable, Identifiable {
-    case c33F3 = "33F3"
-    case cEA02 = "EA02"
-    case cEA05 = "EA05"
-    case cEA06 = "EA06"
-    var id: String { rawValue }
-}
-
+// MARK: - BLE Manager
 final class BLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     @Published var stateText: String = "블루투스 초기화 중..."
     @Published var isScanning: Bool = false
     @Published var devices: [DiscoveredDevice] = []
     @Published var connectedPeripheral: CBPeripheral?
-    @Published var lastEventText: String = "대기 중 (안경 버튼을 눌러보세요)"
     @Published var logs: [String] = []
+
+    var onButtonPressed: (() -> Void)?
 
     private var centralManager: CBCentralManager!
     private var discoveredMap: [UUID: DiscoveredDevice] = [:]
-    private var charsByUUID: [String: CBCharacteristic] = [:]
+    private var connectedAt: Date?
 
     override init() {
         super.init()
@@ -44,115 +40,49 @@ final class BLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
 
     func log(_ message: String) {
         let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss.SSS"
+        formatter.dateFormat = "HH:mm:ss"
         let line = "[\(formatter.string(from: Date()))] \(message)"
         DispatchQueue.main.async {
             self.logs.append(line)
+            if self.logs.count > 100 { self.logs.removeFirst() }
         }
     }
 
     func startScan() {
         guard centralManager.state == .poweredOn else {
-            log("블루투스가 켜져 있지 않습니다.")
+            log("블루투스가 꺼져 있습니다.")
             return
         }
         discoveredMap.removeAll()
         devices.removeAll()
         isScanning = true
         centralManager.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
-        log("BLE 기기 검색 시작...")
+        log("M88 안경 검색 시작...")
     }
 
     func stopScan() {
         centralManager.stopScan()
         isScanning = false
-        log("BLE 기기 검색 중지")
     }
 
     func connect(to device: DiscoveredDevice) {
         stopScan()
-        log("연결 시도: \(device.name) (\(device.id.uuidString))")
+        log("연결 시도: \(device.name)")
         centralManager.connect(device.peripheral, options: nil)
     }
 
     func disconnect() {
         guard let p = connectedPeripheral else { return }
-        log("연결 해제 요청: \(p.name ?? "Unknown")")
         centralManager.cancelPeripheralConnection(p)
     }
 
-    func clearLogs() {
-        logs.removeAll()
-    }
-
-    func readFA00Registers() {
-        guard let p = connectedPeripheral else {
-            log("먼저 안경을 연결해 주세요.")
-            return
-        }
-        for uuid in ["EA05", "EA06"] {
-            if let char = charsByUUID[uuid] {
-                log("READ 요청 -> [\(uuid)]")
-                p.readValue(for: char)
-            } else {
-                log("특성 없음: \(uuid)")
-            }
-        }
-    }
-
-    func sendHex(_ rawHex: String, target: WriteTarget, padTo20: Bool) {
-        guard let p = connectedPeripheral else {
-            log("먼저 안경을 연결해 주세요.")
-            return
-        }
-        guard let char = charsByUUID[target.rawValue] else {
-            log("전송 실패: 특성 [\(target.rawValue)]을 찾지 못했습니다.")
-            return
-        }
-
-        let cleaned = rawHex
-            .replacingOccurrences(of: "0x", with: "", options: .caseInsensitive)
-            .replacingOccurrences(of: " ", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        guard !cleaned.isEmpty, cleaned.count % 2 == 0 else {
-            log("HEX 형식 오류: 2자리씩 짝수로 입력해 주세요.")
-            return
-        }
-
-        var bytes: [UInt8] = []
-        var index = cleaned.startIndex
-        while index < cleaned.endIndex {
-            let nextIndex = cleaned.index(index, offsetBy: 2)
-            let byteStr = String(cleaned[index..<nextIndex])
-            guard let byte = UInt8(byteStr, radix: 16) else {
-                log("HEX 변환 오류: '\(byteStr)'")
-                return
-            }
-            bytes.append(byte)
-            index = nextIndex
-        }
-
-        if padTo20 && bytes.count < 20 {
-            bytes.append(contentsOf: Array(repeating: 0x00, count: 20 - bytes.count))
-        }
-
-        let payload = Data(bytes)
-        let hexPreview = bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
-        log("TX [\(target.rawValue)] (\(bytes.count)B): \(hexPreview)")
-        p.writeValue(payload, for: char, type: .withResponse)
-    }
-
-    // MARK: - CBCentralManagerDelegate
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         switch central.state {
-        case .poweredOn: stateText = "블루투스 켜짐 (준비 완료)"
-        case .poweredOff: stateText = "블루투스 꺼짐 (설정에서 켜주세요)"
-        case .unauthorized: stateText = "블루투스 권한 거부됨"
-        case .unsupported: stateText = "BLE 미지원 기기"
+        case .poweredOn: stateText = "블루투스 준비 완료"
+        case .poweredOff: stateText = "블루투스 꺼짐"
+        case .unauthorized: stateText = "블루투스 권한 필요"
         default: stateText = "상태 확인 중..."
         }
-        log("BLE 상태 변경: \(stateText)")
     }
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
@@ -170,254 +100,443 @@ final class BLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        charsByUUID.removeAll()
+        connectedAt = Date()
         DispatchQueue.main.async {
             self.connectedPeripheral = peripheral
-            self.lastEventText = "연결됨 (버튼 입력 대기 중)"
         }
         peripheral.delegate = self
-        let withResp = peripheral.maximumWriteValueLength(for: .withResponse)
-        let withoutResp = peripheral.maximumWriteValueLength(for: .withoutResponse)
-        log("연결 성공: \(peripheral.name ?? "Unknown")")
-        log("최대 쓰기 길이 - withResponse: \(withResp)B / withoutResponse: \(withoutResp)B")
+        log("연결 성공: \(peripheral.name ?? "M88")")
         peripheral.discoverServices(nil)
     }
 
-    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
-        log("연결 실패: \(error?.localizedDescription ?? "알 수 없는 오류")")
-    }
-
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        charsByUUID.removeAll()
+        connectedAt = nil
         DispatchQueue.main.async {
             self.connectedPeripheral = nil
-            self.lastEventText = "연결 해제됨"
         }
-        log("연결 해제됨: \(error?.localizedDescription ?? "정상 종료")")
+        log("연결 해제됨")
     }
 
-    // MARK: - CBPeripheralDelegate
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        if let error = error {
-            log("서비스 검색 오류: \(error.localizedDescription)")
-            return
-        }
         guard let services = peripheral.services else { return }
-        log("서비스 \(services.count)개 발견")
         for service in services {
-            log("  [Service] \(service.uuid.uuidString)")
             peripheral.discoverCharacteristics(nil, for: service)
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        if let error = error {
-            log("특성 검색 오류(\(service.uuid.uuidString)): \(error.localizedDescription)")
-            return
-        }
         guard let chars = service.characteristics else { return }
         for char in chars {
-            let uuidKey = char.uuid.uuidString.uppercased()
-            charsByUUID[uuidKey] = char
-
-            var props: [String] = []
-            if char.properties.contains(.read) { props.append("READ") }
-            if char.properties.contains(.write) { props.append("WRITE") }
-            if char.properties.contains(.writeWithoutResponse) { props.append("WRITE_NO_RESP") }
-            if char.properties.contains(.notify) { props.append("NOTIFY") }
-            if char.properties.contains(.indicate) { props.append("INDICATE") }
-            log("    [Char] \(service.uuid.uuidString) -> \(uuidKey) (\(props.joined(separator: ", ")))")
-
-            if char.properties.contains(.notify) || char.properties.contains(.indicate) {
+            if char.uuid.uuidString.uppercased() == "33F4" {
                 peripheral.setNotifyValue(true, for: char)
+                log("버튼 신호(33F4) 수신 대기 중")
             }
-        }
-    }
-
-    func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
-        if let error = error {
-            log("NOTIFY 구독 실패(\(characteristic.uuid.uuidString)): \(error.localizedDescription)")
-        } else {
-            log("NOTIFY 구독 성공: \(characteristic.uuid.uuidString)")
-        }
-    }
-
-    func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
-        if let error = error {
-            log("TX 응답 오류[\(characteristic.uuid.uuidString)]: \(error.localizedDescription)")
-        } else {
-            log("TX 응답 확인[\(characteristic.uuid.uuidString)]: 기기 수신 완료")
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-        if let error = error {
-            log("수신 오류(\(characteristic.uuid.uuidString)): \(error.localizedDescription)")
-            return
-        }
-        guard let data = characteristic.value else { return }
+        guard let data = characteristic.value, !data.isEmpty else { return }
         let uuid = characteristic.uuid.uuidString.uppercased()
-        let hex = data.map { String(format: "%02X", $0) }.joined(separator: " ")
-        log("RX [\(uuid)] (\(data.count)B): \(hex)")
 
-        if uuid == "33F4", data.count >= 3, data[0] == 0x54 {
-            let eventCode = String(format: "%02X %02X", data[1], data[2])
-            let desc: String
-            switch (data[1], data[2]) {
-            case (0x06, 0x01): desc = "버튼 신호 A (54 06 01)"
-            case (0x12, 0x04): desc = "버튼 신호 B (54 12 04)"
-            default: desc = "이벤트 (54 \(eventCode))"
+        if uuid == "33F4", data[0] == 0x54 {
+            // 연결 직후 4초간 들어오는 초기 상태 패킷 무시
+            if let connectedAt = connectedAt, Date().timeIntervalSince(connectedAt) < 4.0 {
+                return
             }
+            let hex = data.prefix(3).map { String(format: "%02X", $0) }.joined(separator: " ")
+            log("★ 안경 버튼 감지 (\(hex))")
             DispatchQueue.main.async {
-                self.lastEventText = desc
+                self.onButtonPressed?()
             }
-            log("★ [이벤트 감지] \(desc)")
         }
     }
 }
 
+// MARK: - Voice & Gemini Assistant Manager
+final class AssistantManager: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+    enum Status: String {
+        case idle = "대기 중 (안경 버튼을 누르세요)"
+        case listening = "듣는 중... 말씀하세요"
+        case thinking = "Gemini가 답변 생성 중..."
+        case speaking = "답변을 읽어주는 중..."
+    }
+
+    @Published var status: Status = .idle
+    @Published var questionText: String = ""
+    @Published var answerText: String = ""
+    @Published var errorMessage: String = ""
+
+    private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "ko-KR"))
+    private let audioEngine = AVAudioEngine()
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private let synthesizer = AVSpeechSynthesizer()
+    private var silenceTimer: Timer?
+
+    private var currentApiKey: String = ""
+    private var currentModel: String = "gemini-2.5-flash"
+
+    override init() {
+        super.init()
+        synthesizer.delegate = self
+        requestPermissions()
+    }
+
+    func requestPermissions() {
+        SFSpeechRecognizer.requestAuthorization { _ in }
+        AVAudioSession.sharedInstance().requestRecordPermission { _ in }
+    }
+
+    func toggleListening(apiKey: String, model: String) {
+        if status == .listening {
+            finishListeningAndAsk()
+        } else if status == .speaking {
+            synthesizer.stopSpeaking(at: .immediate)
+            status = .idle
+        } else if status == .idle {
+            startListening(apiKey: apiKey, model: model)
+        }
+    }
+
+    func startListening(apiKey: String, model: String) {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else {
+            errorMessage = "먼저 상단에 Gemini API 키를 입력해 주세요."
+            return
+        }
+
+        currentApiKey = trimmedKey
+        currentModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        errorMessage = ""
+        questionText = ""
+
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+
+        stopAudioEngine()
+
+        do {
+            let audioSession = AVAudioSession.sharedInstance()
+            try audioSession.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP])
+            try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+        } catch {
+            errorMessage = "오디오 설정 오류: \(error.localizedDescription)"
+            return
+        }
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        recognitionRequest = request
+
+        let inputNode = audioEngine.inputNode
+        let format = inputNode.outputFormat(forBus: 0)
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            request.append(buffer)
+        }
+
+        audioEngine.prepare()
+        do {
+            try audioEngine.start()
+        } catch {
+            errorMessage = "마이크 시작 오류: \(error.localizedDescription)"
+            return
+        }
+
+        DispatchQueue.main.async {
+            self.status = .listening
+        }
+
+        // 8초 동안 아무 말도 없으면 자동 종료
+        resetSilenceTimer(seconds: 8.0)
+
+        recognitionTask = speechRecognizer?.recognitionTask(with: request) { [weak self] result, error in
+            guard let self = self else { return }
+            if let result = result {
+                let text = result.bestTranscription.formattedString
+                DispatchQueue.main.async {
+                    self.questionText = text
+                    // 말이 인식되면 2.5초 침묵 후 자동 전송
+                    self.resetSilenceTimer(seconds: 2.5)
+                }
+            }
+            if error != nil {
+                DispatchQueue.main.async {
+                    if self.status == .listening {
+                        self.finishListeningAndAsk()
+                    }
+                }
+            }
+        }
+    }
+
+    private func resetSilenceTimer(seconds: TimeInterval) {
+        silenceTimer?.invalidate()
+        silenceTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
+            self?.finishListeningAndAsk()
+        }
+    }
+
+    func finishListeningAndAsk() {
+        silenceTimer?.invalidate()
+        silenceTimer = nil
+        stopAudioEngine()
+
+        let prompt = questionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else {
+            DispatchQueue.main.async {
+                self.status = .idle
+                self.errorMessage = "인식된 음성이 없습니다. 다시 시도해 주세요."
+            }
+            return
+        }
+
+        askGemini(prompt: prompt)
+    }
+
+    private func stopAudioEngine() {
+        if audioEngine.isRunning {
+            audioEngine.stop()
+            audioEngine.inputNode.removeTap(onBus: 0)
+        }
+        recognitionRequest?.endAudio()
+        recognitionRequest = nil
+        recognitionTask?.cancel()
+        recognitionTask = nil
+    }
+
+    private func askGemini(prompt: String) {
+        DispatchQueue.main.async {
+            self.status = .thinking
+            self.answerText = ""
+        }
+
+        let urlString = "https://generativelanguage.googleapis.com/v1beta/models/\(currentModel):generateContent?key=\(currentApiKey)"
+        guard let url = URL(string: urlString) else {
+            DispatchQueue.main.async {
+                self.status = .idle
+                self.errorMessage = "잘못된 모델명 또는 URL입니다."
+            }
+            return
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        let body: [String: Any] = [
+            "contents": [
+                [
+                    "parts": [
+                        ["text": "스마트 안경 음성 비서로서 핵심만 간결하고 자연스러운 한국어 구어체로 2~3문장 이내로 답해줘. 질문: \(prompt)"]
+                    ]
+                ]
+            ]
+        ]
+
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            guard let self = self else { return }
+            if let error = error {
+                DispatchQueue.main.async {
+                    self.status = .idle
+                    self.errorMessage = "네트워크 오류: \(error.localizedDescription)"
+                }
+                return
+            }
+
+            guard let data = data else { return }
+
+            do {
+                if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let candidates = json["candidates"] as? [[String: Any]],
+                   let content = candidates.first?["content"] as? [String: Any],
+                   let parts = content["parts"] as? [[String: Any]],
+                   let text = parts.first?["text"] as? String {
+                    let cleanText = text.replacingOccurrences(of: "*", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    DispatchQueue.main.async {
+                        self.answerText = cleanText
+                        self.speak(cleanText)
+                    }
+                } else {
+                    let raw = String(data: data, encoding: .utf8) ?? "응답 파싱 실패"
+                    DispatchQueue.main.async {
+                        self.status = .idle
+                        self.errorMessage = "API 오류: \(raw.prefix(150))"
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.status = .idle
+                    self.errorMessage = "응답 처리 오류: \(error.localizedDescription)"
+                }
+            }
+        }.resume()
+    }
+
+    private func speak(_ text: String) {
+        do {
+            let audioSession = AVAudioSession.sharedInstance()
+            try audioSession.setCategory(.playback, mode: .spokenAudio, options: [.allowBluetooth, .allowBluetoothA2DP])
+            try audioSession.setActive(true)
+        } catch {}
+
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = AVSpeechSynthesisVoice(language: "ko-KR")
+        utterance.rate = 0.52
+        status = .speaking
+        synthesizer.speak(utterance)
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async {
+            self.status = .idle
+        }
+    }
+}
+
+// MARK: - Main UI
 struct ContentView: View {
     @StateObject private var ble = BLEManager()
-    @State private var selectedTarget: WriteTarget = .c33F3
-    @State private var hexInput: String = "01 00 01 00 01 00 01 00 02"
-    @State private var padTo20: Bool = true
-    @State private var copiedAlert = false
+    @StateObject private var assistant = AssistantManager()
+
+    @AppStorage("gemini_api_key") private var apiKey: String = ""
+    @AppStorage("gemini_model") private var modelName: String = "gemini-2.5-flash"
 
     var body: some View {
         NavigationView {
-            VStack(spacing: 8) {
-                HStack {
-                    Text(ble.stateText)
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                    Spacer()
-                    if ble.connectedPeripheral != nil {
-                        Button("연결 해제") { ble.disconnect() }
+            ScrollView {
+                VStack(spacing: 14) {
+                    // 1. BLE 연결 영역
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(ble.connectedPeripheral != nil ? "M88 연결됨" : ble.stateText)
+                                .font(.headline)
+                                .foregroundColor(ble.connectedPeripheral != nil ? .green : .secondary)
+                        }
+                        Spacer()
+                        if ble.connectedPeripheral != nil {
+                            Button("연결 해제") { ble.disconnect() }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.red)
+                        } else {
+                            Button(ble.isScanning ? "검색 중지" : "안경 검색") {
+                                ble.isScanning ? ble.stopScan() : ble.startScan()
+                            }
                             .buttonStyle(.borderedProminent)
-                            .tint(.red)
-                    } else {
-                        Button(ble.isScanning ? "검색 중지" : "안경 검색") {
-                            ble.isScanning ? ble.stopScan() : ble.startScan()
+                        }
+                    }
+                    .padding()
+                    .background(Color(.secondarySystemBackground))
+                    .cornerRadius(12)
+
+                    if ble.connectedPeripheral == nil && !ble.devices.isEmpty {
+                        VStack(spacing: 6) {
+                            ForEach(ble.devices.prefix(6)) { device in
+                                Button {
+                                    ble.connect(to: device)
+                                } label: {
+                                    HStack {
+                                        Text(device.name).font(.subheadline.bold())
+                                        Spacer()
+                                        Text("\(device.rssi) dBm").font(.caption).foregroundColor(.blue)
+                                    }
+                                    .padding(10)
+                                    .background(Color(.tertiarySystemBackground))
+                                    .cornerRadius(8)
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Gemini API 설정
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Gemini API 설정").font(.subheadline.bold())
+                        SecureField("Gemini API 키 붙여넣기", text: $apiKey)
+                            .textFieldStyle(.roundedBorder)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        TextField("모델명 (예: gemini-2.5-flash)", text: $modelName)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                    }
+                    .padding()
+                    .background(Color(.secondarySystemBackground))
+                    .cornerRadius(12)
+
+                    // 3. AI 비서 상태 및 수동 버튼
+                    VStack(spacing: 12) {
+                        Text(assistant.status.rawValue)
+                            .font(.headline)
+                            .foregroundColor(assistant.status == .listening ? .red : .blue)
+
+                        Button {
+                            assistant.toggleListening(apiKey: apiKey, model: modelName)
+                        } label: {
+                            Text(assistant.status == .listening ? "질문 끝내기" : (assistant.status == .speaking ? "읽기 중지" : "직접 말하기 테스트"))
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
                         }
                         .buttonStyle(.borderedProminent)
-                    }
-                }
-                .padding(.horizontal)
+                        .tint(assistant.status == .listening ? .red : .blue)
 
-                if ble.connectedPeripheral == nil {
-                    List(ble.devices) { device in
-                        Button {
-                            ble.connect(to: device)
-                        } label: {
-                            HStack {
-                                VStack(alignment: .leading) {
-                                    Text(device.name).font(.headline)
-                                    Text(device.id.uuidString).font(.caption2).foregroundColor(.secondary)
-                                }
-                                Spacer()
-                                Text("\(device.rssi) dBm").font(.caption).foregroundColor(.blue)
+                        if !assistant.errorMessage.isEmpty {
+                            Text(assistant.errorMessage)
+                                .font(.caption)
+                                .foregroundColor(.red)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+
+                        if !assistant.questionText.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("내 질문").font(.caption.bold()).foregroundColor(.secondary)
+                                Text(assistant.questionText).font(.body)
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                            .background(Color(.tertiarySystemBackground))
+                            .cornerRadius(8)
+                        }
+
+                        if !assistant.answerText.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Gemini 답변").font(.caption.bold()).foregroundColor(.blue)
+                                Text(assistant.answerText).font(.body)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                            .background(Color.blue.opacity(0.1))
+                            .cornerRadius(8)
                         }
                     }
-                    .frame(maxHeight: 200)
-                } else {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("최근 이벤트: \(ble.lastEventText)")
-                            .font(.subheadline.bold())
-                            .foregroundColor(.blue)
-
-                        Picker("전송 대상", selection: $selectedTarget) {
-                            ForEach(WriteTarget.allCases) { target in
-                                Text(target.rawValue).tag(target)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                Button("EA05/06 읽기") {
-                                    ble.readFA00Registers()
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(.teal)
-
-                                Button("AI응답(01..02)") {
-                                    hexInput = "01 00 01 00 01 00 01 00 02"
-                                    ble.sendHex(hexInput, target: selectedTarget, padTo20: padTo20)
-                                }
-                                .buttonStyle(.bordered)
-
-                                Button("마이크(08..01)") {
-                                    hexInput = "08 00 01 00 01 00 01 00 01"
-                                    ble.sendHex(hexInput, target: selectedTarget, padTo20: padTo20)
-                                }
-                                .buttonStyle(.bordered)
-
-                                Button("촬영(04..01)") {
-                                    hexInput = "04 00 01 00 01 00 01 00 01"
-                                    ble.sendHex(hexInput, target: selectedTarget, padTo20: padTo20)
-                                }
-                                .buttonStyle(.bordered)
-                            }
-                            .font(.caption)
-                        }
-
-                        HStack {
-                            TextField("HEX 입력 (예: 01 00 01...)", text: $hexInput)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.system(.caption, design: .monospaced))
-                                .textInputAutocapitalization(.characters)
-                                .autocorrectionDisabled()
-
-                            Toggle("20B", isOn: $padTo20)
-                                .labelsHidden()
-                            Text("20B")
-                                .font(.caption2)
-
-                            Button("전송") {
-                                ble.sendHex(hexInput, target: selectedTarget, padTo20: padTo20)
-                            }
-                            .buttonStyle(.borderedProminent)
-                        }
-                    }
-                    .padding(10)
+                    .padding()
                     .background(Color(.secondarySystemBackground))
-                    .cornerRadius(10)
-                    .padding(.horizontal)
-                }
+                    .cornerRadius(12)
 
-                HStack {
-                    Text("실시간 진단 로그 (\(ble.logs.count))").font(.headline)
-                    Spacer()
-                    Button("전체 복사") {
-                        UIPasteboard.general.string = ble.logs.joined(separator: "\n")
-                        copiedAlert = true
-                    }
-                    .buttonStyle(.bordered)
-                    Button("지우기") { ble.clearLogs() }
-                        .buttonStyle(.bordered)
-                }
-                .padding(.horizontal)
-
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(Array(ble.logs.enumerated()), id: \.offset) { _, line in
-                            Text(line)
-                                .font(.system(.caption2, design: .monospaced))
-                                .textSelection(.enabled)
+                    // 4. 간단 로그
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("연결 로그").font(.caption.bold()).foregroundColor(.secondary)
+                        ForEach(ble.logs.suffix(6), id: \.self) { line in
+                            Text(line).font(.system(.caption2, design: .monospaced))
                         }
                     }
-                    .padding(.horizontal)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+                    .background(Color(.secondarySystemBackground))
+                    .cornerRadius(12)
                 }
-                .background(Color(.secondarySystemBackground))
-                .cornerRadius(8)
-                .padding(.horizontal)
+                .padding()
             }
-            .navigationTitle("M88 BLE 진단앱 V2")
-            .alert("로그 복사 완료", isPresented: $copiedAlert) {
-                Button("확인", role: .cancel) {}
-            } message: {
-                Text("진단 로그가 클립보드에 복사되었습니다.")
+            .navigationTitle("M88 AI 비서 V3")
+            .onAppear {
+                ble.onButtonPressed = {
+                    assistant.toggleListening(apiKey: apiKey, model: modelName)
+                }
             }
         }
     }

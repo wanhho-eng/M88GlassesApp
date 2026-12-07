@@ -646,6 +646,7 @@ final class AssistantManager:
 
     enum Status: String {
         case idle = "대기 중"
+        case preparing = "안경 오디오 연결 확인 중..."
         case listening = "안경 마이크로 듣는 중..."
         case thinking = "Gemini 4 Neon 답변 생성 중..."
         case speaking = "안경 스피커로 답변 중..."
@@ -656,6 +657,8 @@ final class AssistantManager:
     @Published var answerText = ""
     @Published var errorMessage = ""
     @Published var routeText = "안경 오디오 경로 미확인"
+    @Published private(set) var isLocalAudioTest = false
+    var onDiagnosticLog: ((String) -> Void)?
 
     private let speechRecognizer =
         SFSpeechRecognizer(
@@ -698,54 +701,84 @@ final class AssistantManager:
         NotificationCenter.default.removeObserver(self)
     }
 
-    private func configureGlassesAudio() throws {
+    // 사용자가 Headset의 소리가 실제 M88에서 나옴을 확인했습니다.
+    // 이름은 후보 선택에만 쓰고, 녹음 중에는 선택한 입력의 UID를 검사합니다.
+    @MainActor
+    private func configureGlassesAudio() async throws {
         let session = AVAudioSession.sharedInstance()
+        selectedInputUID = nil
 
         try session.setCategory(
             .playAndRecord,
             mode: .voiceChat,
             options: [.allowBluetooth]
         )
-
         try session.setActive(true)
 
-        let candidates =
-            (session.availableInputs ?? []).filter {
-                $0.portType == .bluetoothHFP
-                && $0.portName.uppercased().contains("M88")
+        var chosenInput: AVAudioSessionPortDescription?
+        var lastInputSummary = ""
+
+        // 오디오 세션 활성화 뒤 HFP 입력 목록이 나타날 시간을 줍니다.
+        for _ in 0..<30 {
+            let available = session.availableInputs ?? []
+            let summary = available.map {
+                "\($0.portName) [\($0.portType.rawValue)]"
+            }.joined(separator: ", ")
+            if summary != lastInputSummary {
+                onDiagnosticLog?("사용 가능한 입력: \(summary)")
+                lastInputSummary = summary
             }
 
-        guard candidates.count == 1,
-              let input = candidates.first else {
+            let candidates = available.filter {
+                let name = $0.portName.trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                ).uppercased()
+                return $0.portType == .bluetoothHFP
+                    && (name == "HEADSET" || name.contains("M88"))
+            }
+
+            if candidates.count > 1 {
+                throw NSError(
+                    domain: "M88Audio", code: 1,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "안경 후보가 여러 개입니다. 다른 헤드셋 연결을 해제한 뒤 다시 시험해 주세요."]
+                )
+            }
+            if let input = candidates.first {
+                chosenInput = input
+                break
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+
+        guard let input = chosenInput else {
             throw NSError(
-                domain: "M88Audio",
-                code: 1,
-                userInfo: [
-                    NSLocalizedDescriptionKey:
-                        "M88 안경 마이크를 식별하지 못했습니다. "
-                        + "iPhone 설정에서 안경 오디오 연결을 "
-                        + "확인해 주세요."
-                ]
+                domain: "M88Audio", code: 2,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "Headset 또는 M88의 통화용 마이크를 찾지 못했습니다. 음악 출력 성공과 마이크 연결 성공은 별개입니다."]
             )
         }
 
         selectedInputUID = input.uid
-
+        onDiagnosticLog?("안경 입력 선택: \(input.portName) [\(input.portType.rawValue)]")
         try session.setPreferredInput(input)
 
-        updateRouteText()
-
-        guard isGlassesRouteActive() else {
-            throw NSError(
-                domain: "M88Audio",
-                code: 2,
-                userInfo: [
-                    NSLocalizedDescriptionKey:
-                        "안경 오디오 경로가 아직 적용되지 않았습니다. "
-                        + "잠시 후 다시 시험해 주세요."
-                ]
-            )
+        // setPreferredInput은 변경 요청입니다. 실제 경로가 바뀐 뒤에만 녹음합니다.
+        for _ in 0..<30 {
+            updateRouteText()
+            if isGlassesRouteActive() {
+                onDiagnosticLog?("안경 HFP 경로 확인: \(routeText)")
+                return
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
         }
+
+        onDiagnosticLog?("오디오 경로 적용 실패: \(routeText)")
+        throw NSError(
+            domain: "M88Audio", code: 3,
+            userInfo: [NSLocalizedDescriptionKey:
+                "입력과 출력이 안경의 통화용 경로로 바뀌지 않았습니다. 진단 로그를 공유해 주세요."]
+        )
     }
 
     private func isGlassesRouteActive() -> Bool {
@@ -799,6 +832,7 @@ final class AssistantManager:
             }
 
             self.updateRouteText()
+            self.onDiagnosticLog?("경로 변경: \(self.routeText)")
 
             if (
                 self.status == .listening
@@ -846,10 +880,21 @@ final class AssistantManager:
         }
     }
 
+    func startAudioTest() {
+        if status == .listening && isLocalAudioTest {
+            finishListeningAndAsk()
+            return
+        }
+        guard status == .idle else { return }
+        startListening(apiKey: "", model: m88GeminiModelID, localAudioTest: true)
+    }
+
     func startListening(
         apiKey: String,
-        model: String
+        model: String,
+        localAudioTest: Bool = false
     ) {
+        guard status == .idle else { return }
         guard
             SFSpeechRecognizer.authorizationStatus()
                 == .authorized,
@@ -871,7 +916,7 @@ final class AssistantManager:
             in: .whitespacesAndNewlines
         )
 
-        guard !trimmedKey.isEmpty else {
+        guard localAudioTest || !trimmedKey.isEmpty else {
             errorMessage =
                 "먼저 Gemini API 키를 입력해 주세요."
             return
@@ -879,9 +924,11 @@ final class AssistantManager:
 
         currentApiKey = trimmedKey
         currentModel = m88GeminiModelID
+        isLocalAudioTest = localAudioTest
 
         errorMessage = ""
         questionText = ""
+        answerText = ""
 
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
@@ -889,15 +936,28 @@ final class AssistantManager:
 
         stopAudioEngine()
 
-        do {
-            try configureGlassesAudio()
-        } catch {
-            errorMessage =
-                "오디오 설정 오류: "
-                + error.localizedDescription
+        status = .preparing
+        onDiagnosticLog?(localAudioTest ? "안경 음성 시험 시작 (Gemini 호출 없음)" : "안경 질문 시작")
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            do {
+                try await self.configureGlassesAudio()
+                self.beginRecognitionOnGlasses()
+            } catch {
+                self.status = .idle
+                self.errorMessage = "오디오 설정 오류: " + error.localizedDescription
+                self.onDiagnosticLog?(self.errorMessage)
+            }
+        }
+    }
+
+    private func beginRecognitionOnGlasses() {
+        guard isGlassesRouteActive() else {
+            status = .idle
+            errorMessage = "안경 마이크 경로가 변경되어 녹음을 시작하지 않았습니다."
+            onDiagnosticLog?(errorMessage)
             return
         }
-
         let request =
             SFSpeechAudioBufferRecognitionRequest()
 
@@ -912,6 +972,7 @@ final class AssistantManager:
 
         guard format.sampleRate > 0,
               format.channelCount > 0 else {
+            status = .idle
             errorMessage =
                 "안경 마이크의 오디오 형식이 준비되지 않았습니다."
 
@@ -937,6 +998,7 @@ final class AssistantManager:
         do {
             try audioEngine.start()
         } catch {
+            status = .idle
             errorMessage =
                 "마이크 시작 오류: "
                 + error.localizedDescription
@@ -946,6 +1008,7 @@ final class AssistantManager:
         }
 
         status = .listening
+        onDiagnosticLog?("안경 마이크 녹음 시작: \(routeText)")
 
         // 최초 전사 결과가 없으면 8초 후 종료합니다.
         resetSilenceTimer(seconds: 8)
@@ -1027,6 +1090,13 @@ final class AssistantManager:
             return
         }
 
+        if isLocalAudioTest {
+            isLocalAudioTest = false
+            answerText = "음성 시험: 인식한 내용을 안경으로 다시 읽습니다."
+            onDiagnosticLog?("음성 시험 인식 완료: \(prompt.count)자 (Gemini 호출 없음)")
+            speak("안경 마이크로 인식한 내용입니다. " + prompt)
+            return
+        }
         askGemini(prompt: prompt)
     }
 
@@ -1216,30 +1286,23 @@ final class AssistantManager:
     }
 
     private func speak(_ text: String) {
-        do {
-            try configureGlassesAudio()
-        } catch {
-            status = .idle
-
-            errorMessage =
-                "안경 음성 출력 오류: "
-                + error.localizedDescription
-
-            return
+        status = .preparing
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            do {
+                try await self.configureGlassesAudio()
+                let utterance = AVSpeechUtterance(string: text)
+                utterance.voice = AVSpeechSynthesisVoice(language: "ko-KR")
+                utterance.rate = 0.52
+                self.status = .speaking
+                self.onDiagnosticLog?("안경 음성 출력 시작: \(self.routeText)")
+                self.synthesizer.speak(utterance)
+            } catch {
+                self.status = .idle
+                self.errorMessage = "안경 음성 출력 오류: " + error.localizedDescription
+                self.onDiagnosticLog?(self.errorMessage)
+            }
         }
-
-        let utterance = AVSpeechUtterance(
-            string: text
-        )
-
-        utterance.voice = AVSpeechSynthesisVoice(
-            language: "ko-KR"
-        )
-
-        utterance.rate = 0.52
-        status = .speaking
-
-        synthesizer.speak(utterance)
     }
 
     func speechSynthesizer(
@@ -1247,7 +1310,10 @@ final class AssistantManager:
         didFinish utterance: AVSpeechUtterance
     ) {
         DispatchQueue.main.async {
-            self.status = .idle
+            if self.status == .speaking {
+                self.status = .idle
+                self.onDiagnosticLog?("안경 음성 출력 완료")
+            }
         }
     }
 }
@@ -1274,13 +1340,18 @@ struct ContentView: View {
                     }
 
                     diagnosticSection
+                    audioTestSection
                     apiSection
                     assistantSection
                 }
                 .padding()
             }
-            .navigationTitle("M88 V3 · 사진 진단 1")
+            .navigationTitle("M88 · 사진·음성 진단 2")
             .onAppear {
+                assistant.onDiagnosticLog = { message in
+                    ble.log("AUDIO " + message)
+                }
+                ble.log("사진·음성 진단 2 · Headset 안경 오디오 지원")
                 ble.onButtonPressed = {
                     assistant.toggleListening(
                         apiKey: apiKey,
@@ -1461,6 +1532,35 @@ struct ContentView: View {
         .cornerRadius(12)
     }
 
+    private var audioTestSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("안경 음성 시험").font(.headline)
+            Text("안경 오디오 이름: Headset")
+            Text("API 키 없이 말한 내용을 글자로 확인하고 안경으로 다시 듣습니다. 사진 진단 모드를 켠 채 사용할 수 있습니다.")
+                .font(.caption).foregroundColor(.secondary)
+            Button(assistant.status == .listening && assistant.isLocalAudioTest
+                   ? "말하기 끝내기" : "안경 마이크·스피커 시험") {
+                assistant.startAudioTest()
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(assistant.status != .idle
+                      && !(assistant.status == .listening && assistant.isLocalAudioTest))
+            Text(assistant.status.rawValue).font(.caption)
+            Text(assistant.routeText).font(.caption)
+            if !assistant.questionText.isEmpty {
+                Text("인식한 말: " + assistant.questionText)
+                    .textSelection(.enabled)
+            }
+            if !assistant.errorMessage.isEmpty {
+                Text(assistant.errorMessage).font(.caption).foregroundColor(.red)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding()
+        .background(Color(.secondarySystemBackground))
+        .cornerRadius(12)
+    }
+
     private var apiSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Gemini API 설정")
@@ -1521,11 +1621,11 @@ struct ContentView: View {
                 ? .red
                 : .blue
             )
-            .disabled(ble.photoDiagnosticMode)
+            .disabled(ble.photoDiagnosticMode || assistant.status == .preparing || assistant.status == .thinking)
 
             if ble.photoDiagnosticMode {
                 Text(
-                    "사진 진단 중에는 음성 테스트를 잠시 중지합니다."
+                    "사진 진단 중에는 Gemini 질문을 중지합니다. 위의 안경 음성 시험은 사용할 수 있습니다."
                 )
                 .font(.caption)
                 .foregroundColor(.secondary)
@@ -1588,6 +1688,9 @@ struct ContentView: View {
 
     private var assistantButtonTitle: String {
         switch assistant.status {
+        case .preparing:
+            return "안경 오디오 연결 확인 중"
+
         case .idle:
             return "안경 마이크 테스트"
 

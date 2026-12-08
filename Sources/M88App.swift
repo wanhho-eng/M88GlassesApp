@@ -136,6 +136,11 @@ final class BLEManager:
     @Published private(set) var canQueryMediaFiles = false
     @Published private(set) var isQueryingMediaFiles = false
     @Published private(set) var mediaFileQueryText = "안경 연결 후 파일 수를 확인할 수 있습니다."
+    @Published private(set) var isOpeningPhotoWiFi = false
+    @Published private(set) var photoWiFiReady = false
+    @Published private(set) var photoWiFiText = "안경 BLE 연결 후 Wi-Fi를 켤 수 있습니다."
+    @Published private(set) var expectedPhotoSSID: String?
+    @Published private(set) var photoServerIP: String?
 
     let diagnosticLogURL: URL
 
@@ -148,6 +153,8 @@ final class BLEManager:
     private var mediaControlCharacteristic: CBCharacteristic?
     private var mediaNotificationsReady = false
     private var mediaFileQueryTimeout: DispatchWorkItem?
+    private var photoWiFiTimeout: DispatchWorkItem?
+    private var controlWritePending = false
 
     private var logHandle: FileHandle?
     private var logBytes = 0
@@ -189,7 +196,7 @@ final class BLEManager:
             queue: nil
         )
 
-        log("사진 진단 1단계 시작")
+        log("사진 가져오기 4 · 기존 안경 음성 기능 유지")
     }
 
     deinit {
@@ -249,7 +256,7 @@ final class BLEManager:
     // WheatAi 1.0.35 SDK의 getMediaFileState: 33F3에 54 05 + 18개의 00.
     // 파일 개수 조회만 수행하며 촬영·삭제·다운로드 완료 명령은 보내지 않습니다.
     func queryStoredMediaFiles() {
-        guard !isQueryingMediaFiles else { return }
+        guard !isQueryingMediaFiles, !isOpeningPhotoWiFi, !controlWritePending else { return }
         guard canQueryMediaFiles,
               let peripheral = connectedPeripheral,
               peripheral.state == .connected,
@@ -280,7 +287,82 @@ final class BLEManager:
         }
         mediaFileQueryTimeout = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: timeout)
+        controlWritePending = true
         peripheral.writeValue(payload, for: characteristic, type: .withResponse)
+    }
+
+    // WheatAi SDK openWifiApMode: 20 bytes, 54 13 01 followed by 17 zeroes.
+    // No undocumented AP-off or download-complete command is sent.
+    func openPhotoWiFi() {
+        guard !isOpeningPhotoWiFi, !isQueryingMediaFiles, !controlWritePending,
+              canQueryMediaFiles,
+              let peripheral = connectedPeripheral, peripheral.state == .connected,
+              let characteristic = mediaControlCharacteristic,
+              characteristic.properties.contains(.write) else {
+            photoWiFiText = "안경 BLE 연결과 알림 준비를 먼저 확인해 주세요."
+            return
+        }
+        let payload = Data([UInt8(0x54), 0x13, 0x01] + Array(repeating: UInt8(0), count: 17))
+        guard peripheral.maximumWriteValueLength(for: .withResponse) >= payload.count else {
+            photoWiFiText = "Wi-Fi 명령 20바이트를 보낼 수 없는 연결입니다."
+            return
+        }
+        photoWiFiReady = false
+        photoServerIP = nil
+        isOpeningPhotoWiFi = true
+        photoWiFiText = "안경 Wi-Fi 준비 응답을 기다립니다…"
+        log("PHOTO TX 33F3: 54 13 01 + 17개의 00 (Wi-Fi AP 열기)")
+        photoWiFiTimeout?.cancel()
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isOpeningPhotoWiFi else { return }
+            self.finishPhotoWiFi("안경 Wi-Fi 준비 응답이 없습니다. 진단 로그를 공유해 주세요.")
+        }
+        photoWiFiTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: timeout)
+        controlWritePending = true
+        peripheral.writeValue(payload, for: characteristic, type: .withResponse)
+    }
+
+    private func finishPhotoWiFi(_ message: String) {
+        photoWiFiTimeout?.cancel()
+        photoWiFiTimeout = nil
+        isOpeningPhotoWiFi = false
+        photoWiFiText = message
+        log("PHOTO " + message)
+    }
+
+    private func consumePhotoWiFiStatus(_ data: Data, peripheral: CBPeripheral) -> Bool {
+        let bytes = [UInt8](data)
+        // The vendor EC identity packet includes the six-byte Bluetooth address.
+        if bytes.first == 0xEC, bytes.count >= 7 {
+            let suffix = bytes[5...6].map { String(format: "%02X", $0) }.joined()
+            let name = peripheral.name ?? "M88"
+            expectedPhotoSSID = name + "-" + suffix
+            return true
+        }
+        guard bytes.count >= 2, bytes[0] == 0x54 else { return false }
+        if bytes[1] == 0x13 {
+            guard bytes.count >= 3 else { return true }
+            if bytes[2] == 1 {
+                photoWiFiReady = true
+                finishPhotoWiFi("Wi-Fi 준비 알림 수신. 아이폰 설정 → Wi-Fi에서 안경 네트워크에 연결한 뒤 돌아와 주세요.")
+            } else {
+                photoWiFiReady = false
+                finishPhotoWiFi("안경 Wi-Fi 상태: \(bytes[2]). 준비 완료 상태가 아닙니다.")
+            }
+            return true
+        }
+        if bytes[1] == 0x04 {
+            if bytes.count >= 7, bytes[2] == 2 {
+                let address = bytes[3...6].map(String.init).joined(separator: ".")
+                if M88PhotoRules.isLocalIPv4(address) {
+                    photoServerIP = address
+                    log("PHOTO 안경이 알린 파일 서버 IPv4: " + address)
+                }
+            }
+            return true
+        }
+        return false
     }
 
     private func finishMediaFileQuery(_ message: String) {
@@ -292,6 +374,14 @@ final class BLEManager:
     }
 
     private func resetMediaFileQuery() {
+        photoWiFiTimeout?.cancel()
+        photoWiFiTimeout = nil
+        controlWritePending = false
+        isOpeningPhotoWiFi = false
+        photoWiFiReady = false
+        expectedPhotoSSID = nil
+        photoServerIP = nil
+        photoWiFiText = "안경 BLE 연결 후 Wi-Fi를 켤 수 있습니다."
         mediaFileQueryTimeout?.cancel()
         mediaFileQueryTimeout = nil
         mediaControlCharacteristic = nil
@@ -686,6 +776,9 @@ final class BLEManager:
             if !mediaNotificationsReady && isQueryingMediaFiles {
                 finishMediaFileQuery("안경 알림 수신이 중단되어 파일 조회를 중단했습니다.")
             }
+            if !mediaNotificationsReady && isOpeningPhotoWiFi {
+                finishPhotoWiFi("안경 알림 수신이 중단됐습니다. 다시 연결해 주세요.")
+            }
         }
     }
 
@@ -696,13 +789,17 @@ final class BLEManager:
     ) {
         guard peripheral.identifier == connectedPeripheral?.identifier,
               characteristic.uuid == CBUUID(string: "33F3") else { return }
+        controlWritePending = false
         if let error = error {
             log("TX ACK 33F3 오류: \(error.localizedDescription)")
             if isQueryingMediaFiles {
                 finishMediaFileQuery("파일 수 조회 명령 쓰기에 실패했습니다.")
             }
+            if isOpeningPhotoWiFi {
+                finishPhotoWiFi("안경 Wi-Fi 켜기 명령 쓰기에 실패했습니다.")
+            }
         } else {
-            log("TX ACK 33F3: 오류 없음 (파일 수 응답과 별도입니다.)")
+            log("TX ACK 33F3: 오류 없음 (실제 기능 응답과 별도입니다.)")
         }
     }
 
@@ -734,6 +831,11 @@ final class BLEManager:
 
         log("RX \(uuid), \(data.count)B: \(fullHex)")
 
+        if peripheral.identifier == connectedPeripheral?.identifier,
+           uuid == "33F4", characteristic.service?.uuid == CBUUID(string: "56FF"),
+           consumePhotoWiFiStatus(data, peripheral: peripheral) {
+            return
+        }
         // 54 06은 파일 개수 상태입니다. 음성 호출 버튼으로 취급하지 않습니다.
         if peripheral.identifier == connectedPeripheral?.identifier,
            uuid == "33F4", consumeMediaFileStatus(data) {
@@ -1450,6 +1552,7 @@ final class AssistantManager:
 struct ContentView: View {
     @StateObject private var ble = BLEManager()
     @StateObject private var assistant = AssistantManager()
+    @StateObject private var photoImport = M88PhotoImportManager()
 
     @State private var apiKey = GeminiKeyStore.load()
 
@@ -1460,6 +1563,7 @@ struct ContentView: View {
             ScrollView {
                 VStack(spacing: 14) {
                     connectionSection
+                    photoImportSection
 
                     if ble.connectedPeripheral == nil
                         && !ble.devices.isEmpty {
@@ -1468,19 +1572,20 @@ struct ContentView: View {
 
                     diagnosticSection
                     mediaFileQuerySection
-                    audioTestSection
+                    audioTestSection.disabled(photoImport.isBusy || ble.isOpeningPhotoWiFi)
                     apiSection
-                    assistantSection
+                    assistantSection.disabled(photoImport.isBusy || ble.isOpeningPhotoWiFi)
                 }
                 .padding()
             }
-            .navigationTitle("M88 · 파일 조회 진단 3")
+            .navigationTitle("M88 · 사진 가져오기 4")
             .onAppear {
                 assistant.onDiagnosticLog = { message in
                     ble.log("AUDIO " + message)
                 }
-                ble.log("파일 조회 진단 3 · Headset 안경 오디오 지원 유지")
+                ble.log("사진 가져오기 4 · Headset 안경 오디오 지원 유지")
                 ble.onButtonPressed = {
+                    guard !photoImport.isBusy, !ble.isOpeningPhotoWiFi else { return }
                     assistant.toggleListening(
                         apiKey: apiKey,
                         model: modelName
@@ -1494,6 +1599,54 @@ struct ContentView: View {
                 }
             }
         }
+    }
+
+    private var photoImportSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("안경 사진 한 장 가져오기").font(.headline)
+            Button(ble.isOpeningPhotoWiFi ? "안경 Wi-Fi 준비 중…" : "① 안경 Wi-Fi 켜기") {
+                ble.openPhotoWiFi()
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!ble.canQueryMediaFiles || ble.isOpeningPhotoWiFi
+                      || ble.isQueryingMediaFiles || photoImport.isBusy || assistant.status != .idle)
+            Text(ble.photoWiFiText).font(.caption).textSelection(.enabled)
+            if ble.photoWiFiReady {
+                Text("② 아이폰 설정 → Wi-Fi에서 안경 네트워크 선택")
+                    .font(.subheadline.bold())
+                if let ssid = ble.expectedPhotoSSID {
+                    Text("예상 이름: " + ssid).textSelection(.enabled)
+                } else {
+                    Text("예상 이름: M88-로 시작하는 네트워크")
+                }
+                Text("제조사 기본 Wi-Fi 암호: 12345678").textSelection(.enabled)
+                Text("인터넷 연결 없음으로 표시될 수 있습니다. 안경 Wi-Fi에 연결한 뒤 이 앱으로 돌아와 주세요.")
+                    .font(.caption).foregroundColor(.secondary)
+                Button("③ 연결했어요 · 사진 한 장 받기") {
+                    photoImport.receive(advertisedIP: ble.photoServerIP) { message in ble.log(message) }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(photoImport.isBusy || assistant.status != .idle)
+            }
+            if photoImport.isBusy {
+                ProgressView()
+                Button("사진 가져오기 취소") { photoImport.cancel() }
+            }
+            Text(photoImport.status).font(.caption).textSelection(.enabled)
+            if let image = photoImport.preview {
+                Image(uiImage: image).resizable().scaledToFit()
+                    .frame(maxHeight: 320).accessibilityLabel("안경에서 받은 사진")
+            }
+            if let url = photoImport.photoURL {
+                ShareLink(item: url) {
+                    Label("받은 사진 공유·저장", systemImage: "square.and.arrow.up")
+                }
+            }
+            Text("안경에 저장된 JPEG 사진 한 장을 가져옵니다. 방금 촬영한 사진인지는 미리보기로 확인해 주세요. 안경 원본은 삭제하지 않습니다.")
+                .font(.caption).foregroundColor(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding().background(Color(.secondarySystemBackground)).cornerRadius(12)
     }
 
     private var connectionSection: some View {
@@ -1580,7 +1733,7 @@ struct ContentView: View {
 
     private var diagnosticSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("사진 진단 1단계")
+            Text("진단 로그")
                 .font(.headline)
 
             Toggle(
@@ -1678,6 +1831,7 @@ struct ContentView: View {
             .buttonStyle(.borderedProminent)
             .disabled(!ble.canQueryMediaFiles
                       || ble.isQueryingMediaFiles
+                      || ble.isOpeningPhotoWiFi || photoImport.isBusy
                       || assistant.status != .idle)
             Text(ble.mediaFileQueryText).font(.caption)
                 .textSelection(.enabled)

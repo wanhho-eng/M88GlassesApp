@@ -43,6 +43,15 @@ struct PhotoTransferChecks {
                   "actual modification time takes priority over a larger filename")
         let malicious = M88PhotoRules.photos(in: "type=file;size=100; ../a.jpg\r\ntype=dir; fake.jpg\r\n", format: "MLSD")
         try check(malicious.isEmpty, "directories and traversal excluded")
+        let lengthResponse = Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".utf8)
+        try check(try M88CellularGemini.parseResponse(lengthResponse, complete: false)?.1 == Data("{}".utf8),
+                  "read a complete response without waiting for TLS socket closure")
+        let chunked503 = Data("HTTP/1.1 503 Service Unavailable\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n".utf8)
+        try check(try M88CellularGemini.parseResponse(Data(chunked503.dropLast()), complete: false) == nil,
+                  "wait for the complete chunk terminator")
+        let (serverStatus, serverBody) = try M88CellularGemini.parseResponse(chunked503, complete: false)!
+        try check(serverStatus == 503 && serverBody == Data("{}".utf8),
+                  "preserve Gemini status and unpack chunked JSON for retry handling")
         let fixture = try jpeg()
         _ = try M88PhotoRules.validateJPEG(fixture)
         do {

@@ -928,6 +928,7 @@ final class AssistantManager:
 
     private var currentApiKey = ""
     private var currentModel = m88GeminiModelID
+    private var voiceQuestionPhotoURL: URL?
 
     override init() {
         super.init()
@@ -957,7 +958,7 @@ final class AssistantManager:
 
         try session.setCategory(
             .playAndRecord,
-            mode: .voiceChat,
+            mode: .default,
             options: [.allowBluetooth]
         )
         try session.setActive(true)
@@ -966,7 +967,7 @@ final class AssistantManager:
         var lastInputSummary = ""
 
         // 오디오 세션 활성화 뒤 HFP 입력 목록이 나타날 시간을 줍니다.
-        for _ in 0..<30 {
+        for _ in 0..<60 {
             let available = session.availableInputs ?? []
             let summary = available.map {
                 "\($0.portName) [\($0.portType.rawValue)]"
@@ -1001,7 +1002,7 @@ final class AssistantManager:
             throw NSError(
                 domain: "M88Audio", code: 2,
                 userInfo: [NSLocalizedDescriptionKey:
-                    "Headset 또는 M88의 통화용 마이크를 찾지 못했습니다. 음악 출력 성공과 마이크 연결 성공은 별개입니다."]
+                    "iPhone이 안경 마이크를 제공하지 않습니다. 설정 → Bluetooth에서 Headset 또는 M88 오디오 장치를 연결한 뒤 다시 시도해 주세요."]
             )
         }
 
@@ -1143,7 +1144,8 @@ final class AssistantManager:
 
     func toggleListening(
         apiKey: String,
-        model: String
+        model: String,
+        photoURL: URL? = nil
     ) {
         if status == .listening {
             finishListeningAndAsk()
@@ -1153,7 +1155,8 @@ final class AssistantManager:
         } else if status == .idle {
             startListening(
                 apiKey: apiKey,
-                model: model
+                model: model,
+                photoURL: photoURL
             )
         }
     }
@@ -1196,6 +1199,7 @@ final class AssistantManager:
     func startListening(
         apiKey: String,
         model: String,
+        photoURL: URL? = nil,
         localAudioTest: Bool = false
     ) {
         guard status == .idle else { return }
@@ -1228,6 +1232,7 @@ final class AssistantManager:
 
         currentApiKey = trimmedKey
         currentModel = m88GeminiModelID
+        voiceQuestionPhotoURL = photoURL
         isLocalAudioTest = localAudioTest
 
         errorMessage = ""
@@ -1266,6 +1271,7 @@ final class AssistantManager:
             SFSpeechAudioBufferRecognitionRequest()
 
         request.shouldReportPartialResults = true
+        request.requiresOnDeviceRecognition = speechRecognizer?.supportsOnDeviceRecognition == true
         recognitionRequest = request
 
         let sessionID = UUID()
@@ -1401,7 +1407,20 @@ final class AssistantManager:
             speak("안경 마이크로 인식한 내용입니다. " + prompt)
             return
         }
-        askGemini(prompt: prompt)
+        if let url = voiceQuestionPhotoURL {
+            do {
+                let image = try Data(contentsOf: url)
+                guard !image.isEmpty, image.count <= 10_000_000 else {
+                    throw M88PhotoError.message("사진 크기가 설명 가능한 범위를 벗어났습니다.")
+                }
+                askGemini(prompt: prompt, imageData: image)
+            } catch {
+                status = .idle
+                errorMessage = "질문에 사용할 사진을 읽지 못했습니다: " + error.localizedDescription
+            }
+        } else {
+            askGemini(prompt: prompt)
+        }
     }
 
     private func stopAudioEngine() {
@@ -1501,10 +1520,10 @@ final class AssistantManager:
         if imageData != nil {
             onDiagnosticLog?("사진 설명 요청 · 셀룰러 전용 연결")
         }
-        requestGemini(request, photo: imageData != nil)
+        requestGemini(request)
     }
 
-    private func requestGemini(_ request: URLRequest, photo: Bool, retries: Int = 2) {
+    private func requestGemini(_ request: URLRequest, retries: Int = 2) {
         let handle: (Data?, Int?, Error?) -> Void = { [weak self] data, statusCode, error in
             guard let self = self else {
                 return
@@ -1515,7 +1534,7 @@ final class AssistantManager:
                     self.status = .idle
 
                     self.errorMessage =
-                        (photo ? "셀룰러 연결 오류: " : "네트워크 오류: ")
+                        "셀룰러 연결 오류: "
                         + error.localizedDescription
                 }
                 return
@@ -1523,11 +1542,11 @@ final class AssistantManager:
 
             if let statusCode, !(200..<300).contains(statusCode) {
                 DispatchQueue.main.async {
-                    if photo && statusCode == 503 && retries > 0 {
+                    if statusCode == 503 && retries > 0 {
                         let delay = retries == 2 ? 2.0 : 4.0
                         self.onDiagnosticLog?("Gemini HTTP 503 · \(Int(delay))초 뒤 셀룰러로 다시 요청")
                         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                            self?.requestGemini(request, photo: true, retries: retries - 1)
+                            self?.requestGemini(request, retries: retries - 1)
                         }
                         return
                     }
@@ -1600,7 +1619,7 @@ final class AssistantManager:
 
                 DispatchQueue.main.async {
                     self.answerText = cleanText
-                    self.speak(cleanText, photo: photo)
+                    self.speak(cleanText, photo: true)
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -1612,19 +1631,13 @@ final class AssistantManager:
                 }
             }
         }
-        if photo {
-            Task {
-                do {
-                    let (code, data) = try await M88CellularGemini.request(request)
-                    handle(data, code, nil)
-                } catch {
-                    handle(nil, nil, error)
-                }
+        Task {
+            do {
+                let (code, data) = try await M88CellularGemini.request(request)
+                handle(data, code, nil)
+            } catch {
+                handle(nil, nil, error)
             }
-        } else {
-            URLSession.shared.dataTask(with: request) { data, response, error in
-                handle(data, (response as? HTTPURLResponse)?.statusCode, error)
-            }.resume()
         }
     }
 
@@ -1632,6 +1645,12 @@ final class AssistantManager:
         guard status == .idle, !answerText.isEmpty else { return }
         errorMessage = ""
         speak(answerText, photo: true)
+    }
+
+    func testGlassesSpeaker() {
+        guard status == .idle else { return }
+        errorMessage = ""
+        speak("안경 스피커 연결을 확인합니다.", photo: true)
     }
 
     private func speak(_ text: String, photo: Bool = false) {
@@ -1726,6 +1745,7 @@ struct ContentView: View {
             ScrollView {
                 VStack(spacing: 14) {
                     connectionSection
+                    assistantSection.disabled(photoImport.isBusy || autoPhotoPending)
                     photoImportSection
 
                     if ble.connectedPeripheral == nil
@@ -1737,11 +1757,10 @@ struct ContentView: View {
                     mediaFileQuerySection
                     audioTestSection.disabled(photoImport.isBusy || ble.isOpeningPhotoWiFi)
                     apiSection
-                    assistantSection.disabled(photoImport.isBusy || ble.isOpeningPhotoWiFi)
                 }
                 .padding()
             }
-            .navigationTitle("M88 · Hydrogen 스피커")
+            .navigationTitle("M88 · AI 비서")
             .onAppear {
                 lastMediaCount = ble.storedMediaFileCount
                 assistant.onDiagnosticLog = { message in
@@ -1752,7 +1771,8 @@ struct ContentView: View {
                     guard !photoImport.isBusy, !ble.isOpeningPhotoWiFi else { return }
                     assistant.toggleListening(
                         apiKey: apiKey,
-                        model: modelName
+                        model: modelName,
+                        photoURL: photoImport.photoURL
                     )
                 }
             }
@@ -1805,17 +1825,20 @@ struct ContentView: View {
             }
             .onChange(of: photoImport.photoURL) { url in
                 guard let url = url else { return }
-                if autoPhotoPending {
+                let shouldListen = autoPhotoPending
+                if shouldListen {
                     if temporaryPhotoSSID != nil {
                         leaveTemporaryPhotoWiFi()
                         postPhotoWiFiNotice = "사진 전송을 마쳐 앱이 연결했던 안경 Wi-Fi를 해제했습니다."
                     } else {
                         postPhotoWiFiNotice = "설정에서 직접 연결한 안경 Wi-Fi는 앱이 해제할 수 없습니다. 다른 앱의 인터넷이 끊기면 안경 Wi-Fi 연결을 해제해 주세요."
                     }
-                    autoPhotoStatus = "사진 수신 완료 · Gemini는 셀룰러로 연결합니다."
+                    autoPhotoStatus = "사진을 받았습니다. ‘듣는 중’이 뜨면 안경에 질문해 주세요."
                     autoPhotoPending = false
                 }
-                assistant.describePhoto(at: url, apiKey: apiKey)
+                if shouldListen {
+                    assistant.startListening(apiKey: apiKey, model: modelName, photoURL: url)
+                }
             }
         }
     }
@@ -1946,7 +1969,7 @@ struct ContentView: View {
                 if !postPhotoWiFiNotice.isEmpty {
                     Text(postPhotoWiFiNotice).font(.caption).foregroundColor(.secondary)
                 }
-                Text("사진을 받으면 Gemini 4 Hydrogen에 자동으로 설명을 요청합니다.")
+                Text("안경에 ‘이게 뭐야?’라고 물으면 이 사진과 질문을 함께 보냅니다.")
                     .font(.caption)
                 Text(assistant.status.rawValue).font(.caption)
                 if !assistant.answerText.isEmpty {
@@ -2248,6 +2271,15 @@ struct ContentView: View {
 
     private var assistantSection: some View {
         VStack(spacing: 12) {
+            Text("안경 AI 비서").font(.headline)
+            HStack {
+                Text("안경 스피커 선택")
+                Spacer()
+                M88SpeakerPicker {}
+                    .frame(width: 44, height: 44)
+            }
+            Button("스피커 소리 확인") { assistant.testGlassesSpeaker() }
+                .disabled(assistant.status != .idle)
             Text(assistant.status.rawValue)
                 .font(.headline)
                 .foregroundColor(
@@ -2263,7 +2295,8 @@ struct ContentView: View {
             Button {
                 assistant.toggleListening(
                     apiKey: apiKey,
-                    model: modelName
+                    model: modelName,
+                    photoURL: photoImport.photoURL
                 )
             } label: {
                 Text(assistantButtonTitle)
@@ -2277,15 +2310,9 @@ struct ContentView: View {
                 ? .red
                 : .blue
             )
-            .disabled(ble.photoDiagnosticMode || assistant.status == .preparing || assistant.status == .thinking)
-
-            if ble.photoDiagnosticMode {
-                Text(
-                    "사진 진단 중에는 Gemini 질문을 중지합니다. 위의 안경 음성 시험은 사용할 수 있습니다."
-                )
-                .font(.caption)
-                .foregroundColor(.secondary)
-            }
+            .disabled(assistant.status == .preparing || assistant.status == .thinking)
+            Text(photoImport.photoURL == nil ? "안경 마이크로 일반 질문을 합니다." : "안경 마이크의 질문과 현재 사진을 함께 사용합니다.")
+                .font(.caption).foregroundColor(.secondary)
 
             if !assistant.errorMessage.isEmpty {
                 Text(assistant.errorMessage)
@@ -2348,7 +2375,7 @@ struct ContentView: View {
             return "안경 오디오 연결 확인 중"
 
         case .idle:
-            return "안경 마이크 테스트"
+            return "안경으로 질문하기"
 
         case .listening:
             return "질문 끝내기"

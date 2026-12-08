@@ -36,6 +36,11 @@ struct PhotoTransferChecks {
         try check(unix.first?.name == "my photo.jpg", "UNIX filename with spaces")
         let dos = M88PhotoRules.photos(in: "12-08-26 09:01AM 100 my photo.jpg\r\n", format: "LIST")
         try check(dos.first?.size == 100, "DOS listing")
+        let misleadingNames = M88PhotoRules.photos(in:
+            "12-08-26 09:01AM 100 image-99.jpg\r\n12-08-26 09:02AM 100 image-01.jpg\r\n",
+            format: "LIST")
+        try check(M88PhotoRules.latestPhoto(misleadingNames)?.name == "image-01.jpg",
+                  "actual modification time takes priority over a larger filename")
         let malicious = M88PhotoRules.photos(in: "type=file;size=100; ../a.jpg\r\ntype=dir; fake.jpg\r\n", format: "MLSD")
         try check(malicious.isEmpty, "directories and traversal excluded")
         let fixture = try jpeg()

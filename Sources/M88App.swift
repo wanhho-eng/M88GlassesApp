@@ -6,8 +6,15 @@ import UIKit
 import Security
 import Foundation
 import Combine
+import NetworkExtension
 
 private let m88GeminiModelID = "gemini-4-neon"
+private let m88PhotoGeminiSession: URLSession = {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.waitsForConnectivity = true
+    configuration.timeoutIntervalForResource = 120
+    return URLSession(configuration: configuration)
+}()
 
 // MARK: - API 키 저장
 
@@ -1464,7 +1471,15 @@ final class AssistantManager:
             return
         }
 
-        URLSession.shared.dataTask(
+        if imageData != nil {
+            onDiagnosticLog?("사진 설명 요청 · 인터넷 연결을 최대 2분 동안 기다릴 수 있습니다.")
+        }
+        requestGemini(request, photoDeadline: imageData == nil ? nil : Date().addingTimeInterval(120))
+    }
+
+    private func requestGemini(_ request: URLRequest, photoDeadline: Date?) {
+        let session = photoDeadline == nil ? URLSession.shared : m88PhotoGeminiSession
+        session.dataTask(
             with: request
         ) { [weak self] data, response, error in
             guard let self = self else {
@@ -1473,6 +1488,14 @@ final class AssistantManager:
 
             if let error = error {
                 DispatchQueue.main.async {
+                    if let deadline = photoDeadline, deadline.timeIntervalSinceNow > 3,
+                       let code = (error as? URLError)?.code,
+                       [.notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed].contains(code) {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                            self?.requestGemini(request, photoDeadline: deadline)
+                        }
+                        return
+                    }
                     self.status = .idle
 
                     self.errorMessage =
@@ -1615,6 +1638,8 @@ struct ContentView: View {
     @State private var lastMediaCount: UInt32?
     @State private var autoPhotoPending = false
     @State private var autoPhotoStatus = "안경 버튼 촬영을 자동 감지할 수 있습니다."
+    @State private var autoPhotoTask: Task<Void, Never>?
+    @State private var temporaryPhotoSSID: String?
 
     private let modelName = m88GeminiModelID
 
@@ -1638,7 +1663,7 @@ struct ContentView: View {
                 }
                 .padding()
             }
-            .navigationTitle("M88 · 사진 가져오기 4")
+            .navigationTitle("M88 · 사진 가져오기 5")
             .onAppear {
                 lastMediaCount = ble.storedMediaFileCount
                 assistant.onDiagnosticLog = { message in
@@ -1661,15 +1686,14 @@ struct ContentView: View {
             }
             .onChange(of: autoPhotoEnabled) { value in
                 UserDefaults.standard.set(value, forKey: "m88.autoPhotoAfterCapture")
-                if !value { autoPhotoPending = false }
+                if !value && autoPhotoPending { stopAutomaticPhoto() }
             }
             .onChange(of: ble.storedMediaFileCount) { value in
                 guard let count = value else {
                     lastMediaCount = nil
                     if autoPhotoPending {
-                        photoImport.cancel()
+                        stopAutomaticPhoto()
                         autoPhotoStatus = "안경 연결이 끊겼습니다."
-                        autoPhotoPending = false
                     }
                     return
                 }
@@ -1684,48 +1708,21 @@ struct ContentView: View {
                 autoPhotoPending = true
                 autoPhotoStatus = "새 파일 1개 감지 · 안경 Wi-Fi를 켜는 중…"
                 ble.log("AUTO 파일 수 \(prior) → \(count): 안경 Wi-Fi 준비 시작")
-                ble.openPhotoWiFi()
-                if !ble.isOpeningPhotoWiFi {
-                    autoPhotoStatus = ble.photoWiFiText
-                    autoPhotoPending = false
-                }
-            }
-            .onChange(of: ble.photoWiFiReady) { ready in
-                guard ready, autoPhotoPending, autoPhotoEnabled else { return }
-                Task { @MainActor in
-                    for _ in 0..<10 {
-                        if ble.photoServerIP != nil { break }
-                        try? await Task.sleep(nanoseconds: 250_000_000)
-                    }
-                    guard autoPhotoPending, autoPhotoEnabled, ble.photoWiFiReady else { return }
-                    guard let address = ble.photoServerIP else {
-                        autoPhotoStatus = "안경 파일 서버 주소가 없어 자동 가져오기를 중지했습니다. 진단 로그를 공유해 주세요."
-                        autoPhotoPending = false
-                        return
-                    }
-                    autoPhotoStatus = "안경 Wi-Fi 자동 연결을 기다리는 중…"
-                    photoImport.receive(advertisedIP: address, waitForWiFi: true) {
-                        message in ble.log(message)
-                    }
-                }
-            }
-            .onChange(of: ble.isOpeningPhotoWiFi) { opening in
-                if !opening && autoPhotoPending && !ble.photoWiFiReady {
-                    autoPhotoStatus = "안경 Wi-Fi 준비에 실패했습니다: " + ble.photoWiFiText
-                    autoPhotoPending = false
-                }
+                autoPhotoTask = Task { await prepareAutomaticPhoto() }
             }
             .onChange(of: photoImport.status) { status in
                 if !photoImport.isBusy && autoPhotoPending
                     && !status.hasPrefix("사진 한 장 저장 완료") {
                     autoPhotoStatus = "자동 가져오기에 실패했습니다: " + photoImport.status
+                    leaveTemporaryPhotoWiFi()
                     autoPhotoPending = false
                 }
             }
             .onChange(of: photoImport.photoURL) { url in
                 guard let url = url else { return }
                 if autoPhotoPending {
-                    autoPhotoStatus = "사진 자동 수신 완료 · Gemini 설명을 요청합니다."
+                    leaveTemporaryPhotoWiFi()
+                    autoPhotoStatus = "사진 수신 완료 · 인터넷 연결이 잡히면 Gemini에 요청합니다."
                     autoPhotoPending = false
                 }
                 assistant.describePhoto(at: url, apiKey: apiKey)
@@ -1733,19 +1730,95 @@ struct ContentView: View {
         }
     }
 
+    @MainActor
+    private func prepareAutomaticPhoto() async {
+        let ssid = ble.expectedPhotoSSID
+        // This address was advertised by this specific device in the successful import log.
+        let knownAddress = ble.photoServerIP ?? (ssid == "M88-D182" ? "192.168.48.1" : nil)
+        if let address = knownAddress,
+           (try? await M88WiFiGateway.waitFor(address, seconds: 1)) != nil {
+            guard !Task.isCancelled else { return }
+            receiveAutomaticPhoto(address)
+            return
+        }
+        guard !Task.isCancelled else { return }
+        ble.openPhotoWiFi()
+        autoPhotoStatus = "안경 Wi-Fi 연결 대기 중…"
+        // A unit with an already active hotspot may omit its BLE ready reply.
+        if let ssid, let address = knownAddress {
+            do {
+                try await Task.sleep(nanoseconds: 2_000_000_000)
+                if (try? await M88WiFiGateway.waitFor(address, seconds: 1)) == nil {
+                    try Task.checkCancellation()
+                    let configuration = NEHotspotConfiguration(
+                        ssid: ssid, passphrase: "12345678", isWEP: false
+                    )
+                    configuration.joinOnce = true
+                    try await NEHotspotConfigurationManager.shared.apply(configuration)
+                    if Task.isCancelled {
+                        NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+                        return
+                    }
+                    temporaryPhotoSSID = ssid
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                let failure = error as NSError
+                ble.log("AUTO iOS Wi-Fi 연결 요청 결과: \(failure.domain) \(failure.code)")
+                autoPhotoStatus = "iOS가 앱의 Wi-Fi 연결 요청을 처리하지 못했습니다. 저장된 안경 Wi-Fi 연결을 기다립니다."
+            }
+        }
+        guard !Task.isCancelled else { return }
+        for _ in 0..<24 where knownAddress == nil && ble.photoServerIP == nil {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if Task.isCancelled { return }
+        }
+        guard let address = ble.photoServerIP ?? knownAddress else {
+            autoPhotoStatus = "안경에서 사진 서버 주소를 받지 못했습니다."
+            autoPhotoPending = false
+            return
+        }
+        receiveAutomaticPhoto(address)
+    }
+
+    @MainActor
+    private func receiveAutomaticPhoto(_ address: String) {
+        ble.log("AUTO 안경 Wi-Fi 경로 확인 후 사진 수신: \(address)")
+        photoImport.receive(advertisedIP: address, waitForWiFi: true) { message in
+            ble.log(message)
+        }
+    }
+
+    private func leaveTemporaryPhotoWiFi() {
+        if let ssid = temporaryPhotoSSID {
+            NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+            temporaryPhotoSSID = nil
+        }
+    }
+
+    @MainActor
+    private func stopAutomaticPhoto() {
+        autoPhotoTask?.cancel()
+        autoPhotoTask = nil
+        photoImport.cancel()
+        leaveTemporaryPhotoWiFi()
+        autoPhotoPending = false
+    }
+
     private var photoImportSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("안경 사진 한 장 가져오기").font(.headline)
             Toggle("안경 버튼 촬영 후 자동 가져오기 시험", isOn: $autoPhotoEnabled)
             Text(autoPhotoStatus).font(.caption).textSelection(.enabled)
-            Text("앱을 켠 상태에서 안경 앞쪽 버튼으로 사진을 찍으세요. 아이폰이 안경 Wi-Fi에 연결되면 사진을 가져와 Gemini로 설명합니다. 자동 연결이 안 되면 아이폰 설정에서 안경 Wi-Fi를 선택해 주세요.")
+            Text("앱을 켜 두고 안경 앞쪽 버튼을 한 번 누르세요. iOS에서 안경 Wi-Fi 연결을 요청하면 허용해 주세요.")
                 .font(.caption).foregroundColor(.secondary)
             Button(ble.isOpeningPhotoWiFi ? "안경 Wi-Fi 준비 중…" : "① 안경 Wi-Fi 켜기") {
                 ble.openPhotoWiFi()
             }
             .buttonStyle(.borderedProminent)
             .disabled(!ble.canQueryMediaFiles || ble.isOpeningPhotoWiFi
-                      || ble.isQueryingMediaFiles || photoImport.isBusy || assistant.status != .idle)
+                      || ble.isQueryingMediaFiles || autoPhotoPending || photoImport.isBusy || assistant.status != .idle)
             Text(ble.photoWiFiText).font(.caption).textSelection(.enabled)
             if ble.photoWiFiReady {
                 Text("② 아이폰 설정 → Wi-Fi에서 안경 네트워크 선택")

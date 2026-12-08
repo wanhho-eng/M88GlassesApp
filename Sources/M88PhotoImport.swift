@@ -1,11 +1,166 @@
 import Foundation
 import Network
 import ImageIO
+import Security
 
 enum M88PhotoError: LocalizedError {
     case message(String)
     var errorDescription: String? {
         switch self { case .message(let text): return text }
+    }
+}
+
+// Photo requests must stay on cellular even while the glasses' Wi-Fi is active.
+enum M88CellularGemini {
+    private static let host = "generativelanguage.googleapis.com"
+    private static let responseLimit = 2 * 1024 * 1024
+    private static let lineBreak = Data([13, 10])
+    private static let headerEnd = Data([13, 10, 13, 10])
+
+    static func request(_ request: URLRequest) async throws -> (Int, Data) {
+        guard let url = request.url, url.scheme == "https", url.host == host,
+              request.httpMethod == "POST", let body = request.httpBody,
+              let key = request.value(forHTTPHeaderField: "x-goog-api-key"),
+              !key.isEmpty, key.utf8.allSatisfy({ (33...126).contains($0) }) else {
+            throw M88PhotoError.message("Gemini 요청 설정이나 API 키 형식이 올바르지 않습니다.")
+        }
+        let path = url.path
+        guard path.hasPrefix("/v1beta/models/"), path.hasSuffix(":generateContent"),
+              path.utf8.allSatisfy({ (33...126).contains($0) }) else {
+            throw M88PhotoError.message("Gemini 요청 주소가 올바르지 않습니다.")
+        }
+        // TLS uses the platform trust checks for the Google hostname.
+        let tls = NWProtocolTLS.Options()
+        sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, host)
+        sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "http/1.1")
+        let parameters = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
+        parameters.requiredInterfaceType = .cellular
+        let connection = NWConnection(host: NWEndpoint.Host(host), port: 443, using: parameters)
+        let queue = DispatchQueue(label: "M88.gemini.cellular")
+        let once = M88Once<(Int, Data)>()
+        let headers = [
+            "POST \(path) HTTP/1.1",
+            "Host: \(host)",
+            "Content-Type: application/json",
+            "Accept-Encoding: identity",
+            "Connection: close",
+            "Content-Length: \(body.count)",
+            "x-goog-api-key: \(key)"
+        ].joined(separator: "\r\n") + "\r\n\r\n"
+        let payload = Data(headers.utf8) + body
+
+        return try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                once.install(continuation)
+                once.arm(seconds: 45) {
+                    once.finish(.failure(M88PhotoError.message("셀룰러 연결이나 Gemini 응답을 기다리는 시간이 지났습니다. M88 앱의 셀룰러 데이터가 켜져 있는지 확인해 주세요.")))
+                    connection.cancel()
+                }
+                connection.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        connection.stateUpdateHandler = nil
+                        connection.send(content: payload, completion: .contentProcessed { error in
+                            if let error {
+                                once.finish(.failure(error))
+                                connection.cancel()
+                            } else {
+                                receive(connection, buffer: Data(), once: once)
+                            }
+                        })
+                    case .failed(let error):
+                        once.finish(.failure(error))
+                        connection.cancel()
+                    case .cancelled:
+                        once.finish(.failure(CancellationError()))
+                    default: break
+                    }
+                }
+                connection.start(queue: queue)
+            }
+        }, onCancel: {
+            once.finish(.failure(CancellationError()))
+            connection.cancel()
+        })
+    }
+
+    private static func receive(_ connection: NWConnection, buffer: Data, once: M88Once<(Int, Data)>) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { data, _, complete, error in
+            do {
+                var bytes = buffer
+                if let data { bytes.append(data) }
+                guard bytes.count <= responseLimit else { throw badResponse }
+                if let result = try parseResponse(bytes, complete: complete) {
+                    once.finish(.success(result))
+                } else if let error {
+                    throw error
+                } else {
+                    receive(connection, buffer: bytes, once: once)
+                    return
+                }
+            } catch {
+                once.finish(.failure(error))
+            }
+            connection.cancel()
+        }
+    }
+
+    private static var badResponse: M88PhotoError { .message("셀룰러에서 받은 Gemini 응답이 불완전합니다.") }
+
+    static func parseResponse(_ bytes: Data, complete: Bool) throws -> (Int, Data)? {
+        guard let separator = bytes.range(of: headerEnd) else {
+            if complete || bytes.count > 32768 { throw badResponse }
+            return nil
+        }
+        guard separator.lowerBound <= 32768,
+              let header = String(data: bytes[..<separator.lowerBound], encoding: .utf8) else { throw badResponse }
+        let lines = header.components(separatedBy: "\r\n")
+        let statusLine = lines.first?.split(separator: " ") ?? []
+        guard statusLine.count >= 2, statusLine[0].hasPrefix("HTTP/1."),
+              let status = Int(statusLine[1]), (200...599).contains(status) else { throw badResponse }
+        var fields: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { throw badResponse }
+            fields[line[..<colon].lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+        }
+        if let encoding = fields["content-encoding"], encoding.lowercased() != "identity" {
+            throw badResponse
+        }
+        let body = Data(bytes[separator.upperBound...])
+        if let encoding = fields["transfer-encoding"] {
+            guard encoding.lowercased() == "chunked" else { throw badResponse }
+            if let decoded = try decodeChunks(body) { return (status, decoded) }
+        } else if let value = fields["content-length"] {
+            guard let length = Int(value), (0...responseLimit).contains(length) else { throw badResponse }
+            if body.count >= length { return (status, Data(body.prefix(length))) }
+        } else if complete {
+            return (status, body)
+        }
+        if complete { throw badResponse }
+        return nil
+    }
+
+    private static func decodeChunks(_ bytes: Data) throws -> Data? {
+        var cursor = bytes.startIndex
+        var result = Data()
+        while let line = bytes.range(of: lineBreak, in: cursor..<bytes.endIndex) {
+            guard line.lowerBound - cursor < 1024,
+                  let raw = String(data: bytes[cursor..<line.lowerBound], encoding: .ascii),
+                  let size = Int(raw.prefix(while: { $0 != ";" }), radix: 16),
+                  (0...(responseLimit - result.count)).contains(size) else { throw badResponse }
+            cursor = line.upperBound
+            guard bytes.endIndex - cursor >= size + 2 else { return nil }
+            let end = cursor + size
+            if size == 0 {
+                if bytes[end..<(end + 2)].elementsEqual(lineBreak)
+                    || bytes.range(of: headerEnd, in: end..<bytes.endIndex) != nil { return result }
+                return nil
+            }
+            guard bytes[end..<(end + 2)].elementsEqual(lineBreak) else { throw badResponse }
+            result.append(contentsOf: bytes[cursor..<end])
+            cursor = end + 2
+        }
+        return nil
     }
 }
 

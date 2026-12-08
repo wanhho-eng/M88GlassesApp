@@ -41,6 +41,14 @@ struct PhotoTransferChecks {
             format: "LIST")
         try check(M88PhotoRules.latestPhoto(misleadingNames)?.name == "image-01.jpg",
                   "actual modification time takes priority over a larger filename")
+        let mixed = "type=file;size=100;modify=20261208090000; scene.jpg\r\n"
+            + "type=file;size=400;modify=20261208090003; scene.MP4\r\n"
+            + "type=file;size=200;modify=20261208090006; audio.wav\r\n"
+        try check(M88PhotoRules.photos(in: mixed, format: "MLSD").count == 1,
+                  "photo-only callers still skip videos")
+        let media = M88PhotoRules.photos(in: mixed, format: "MLSD", includeVideo: true)
+        try check(media.count == 2 && M88PhotoRules.latestPhoto(media)?.name == "scene.MP4",
+                  "a newly captured MP4 is selected alongside JPEGs; stand-alone audio is excluded")
         let malicious = M88PhotoRules.photos(in: "type=file;size=100; ../a.jpg\r\ntype=dir; fake.jpg\r\n", format: "MLSD")
         try check(malicious.isEmpty, "directories and traversal excluded")
         let lengthResponse = Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".utf8)

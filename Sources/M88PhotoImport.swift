@@ -295,6 +295,8 @@ struct M88RemotePhoto {
     let size: Int?
     let modified: String?
 
+    var isVideo: Bool { M88PhotoRules.isMP4Name(name) }
+
     var listingFingerprint: String {
         "\(size.map(String.init) ?? "?")|\(modified ?? "?")"
     }
@@ -302,6 +304,7 @@ struct M88RemotePhoto {
 
 enum M88PhotoRules {
     static let imageLimit = 20 * 1024 * 1024
+    static let inlineMediaLimit = 10_000_000
 
     static func listingDate(_ value: String, as format: String) -> Date? {
         let formatter = DateFormatter()
@@ -355,6 +358,10 @@ enum M88PhotoRules {
         safeName(name) && ["jpg", "jpeg"].contains((name as NSString).pathExtension.lowercased())
     }
 
+    static func isMP4Name(_ name: String) -> Bool {
+        safeName(name) && (name as NSString).pathExtension.lowercased() == "mp4"
+    }
+
     static func passivePort(_ reply: String, extended: Bool) throws -> UInt16 {
         guard let start = reply.firstIndex(of: "("), let end = reply[start...].firstIndex(of: ")") else {
             throw M88PhotoError.message("안경의 파일 전송 포트 응답을 읽지 못했습니다.")
@@ -378,7 +385,7 @@ enum M88PhotoRules {
         throw M88PhotoError.message("안경이 잘못된 파일 전송 포트를 보냈습니다.")
     }
 
-    static func photos(in listing: String, format: String) -> [M88RemotePhoto] {
+    static func photos(in listing: String, format: String, includeVideo: Bool = false) -> [M88RemotePhoto] {
         listing.components(separatedBy: .newlines).prefix(1000).compactMap { line in
             let name: String
             var size: Int?
@@ -430,7 +437,9 @@ enum M88PhotoRules {
             } else {
                 name = line // NLST: do not trim legitimate filename spaces.
             }
-            guard isJPEGName(name), size == nil || (size! > 0 && size! <= imageLimit) else { return nil }
+            let video = includeVideo && isMP4Name(name)
+            guard (video || isJPEGName(name)),
+                  size.map({ $0 > 0 && (video || $0 <= imageLimit) }) ?? true else { return nil }
             return M88RemotePhoto(name: name, size: size, modified: modified)
         }
     }
@@ -572,6 +581,7 @@ final class M88PhotoFTP {
     }
 
     func fetchOne(previous: [String: String]? = nil, requireFresh: Bool = false,
+                  includeVideo: Bool = false,
                   remember: ([String: String]) -> Void = { _ in }) async throws -> (M88RemotePhoto, Data) {
         defer { control.close() }
         report("안경 파일 서버 연결 중")
@@ -591,14 +601,16 @@ final class M88PhotoFTP {
             let (listing, code) = try await transfer(format, limit: 512 * 1024)
             if let listing = listing {
                 let text = String(data: listing, encoding: .utf8) ?? String(decoding: listing, as: UTF8.self)
-                candidates = M88PhotoRules.photos(in: text, format: format)
+                candidates = M88PhotoRules.photos(in: text, format: format, includeVideo: includeVideo)
                 if !candidates.isEmpty { break }
             } else if ![500, 501, 502, 504, 550].contains(code) {
                 throw M88PhotoError.message("안경 파일 목록 조회에 실패했습니다. (응답 \(code))")
             }
         }
         guard !candidates.isEmpty else {
-            throw M88PhotoError.message("안경의 기본 폴더에서 JPEG 사진을 찾지 못했습니다. 촬영음이 나는 사진 한 장을 찍은 뒤 다시 시도해 주세요.")
+            throw M88PhotoError.message(includeVideo
+                ? "안경에서 JPEG 사진이나 MP4 동영상을 찾지 못했습니다. 촬영을 끝낸 뒤 다시 시도해 주세요."
+                : "안경에서 JPEG 사진을 찾지 못했습니다.")
         }
         // Preserve the raw listing fingerprints so comparisons use the same metadata each time.
         let snapshot = Dictionary(candidates.map { ($0.name, $0.listingFingerprint) },
@@ -622,7 +634,7 @@ final class M88PhotoFTP {
             }
         }
         guard let photo = M88PhotoRules.latestPhoto(eligible) else {
-            throw M88PhotoError.message("아직 새 사진이 목록에 나타나지 않았습니다. 잠시 뒤 한 장 더 찍어 주세요.")
+            throw M88PhotoError.message("새 사진이나 동영상이 목록에 아직 없습니다. 녹화 중이라면 먼저 종료해 주세요.")
         }
         if requireFresh, previous == nil {
             let now = Date()
@@ -634,26 +646,31 @@ final class M88PhotoFTP {
             let tied = eligible.filter { $0.modified == photo.modified }.count > 1
             guard recent, !tied else {
                 remember(snapshot)
-                throw M88PhotoError.message("기존 사진 목록을 확인했습니다. 안경 앞쪽 버튼을 한 번 더 누르면 새로 추가된 사진을 가져옵니다.")
+                throw M88PhotoError.message("기존 파일 목록을 확인했습니다. 사진을 한 장 더 찍거나 새 동영상을 촬영하면 새 파일을 가져옵니다.")
             }
         }
-        report("선택한 안경 사진: \(photo.name) · 수정 시각 \(photo.modified ?? "정보 없음")")
+        report("선택한 안경 파일: \(photo.name) · 수정 시각 \(photo.modified ?? "정보 없음")")
         var size = photo.size
+        let transferLimit = photo.isVideo ? M88PhotoRules.inlineMediaLimit : M88PhotoRules.imageLimit
+        let sizeMessage = photo.isVideo
+            ? "동영상이 10MB를 넘습니다. 몇 초짜리 짧은 영상으로 다시 찍어 주세요."
+            : "안경 사진 크기가 잘못되었거나 20MB를 초과합니다."
+        if let size, size > transferLimit { throw M88PhotoError.message(sizeMessage) }
         let sizeReply = try await command("SIZE " + photo.name)
         if sizeReply.code == 213 {
             guard let bytes = Int(sizeReply.text.dropFirst(4).trimmingCharacters(in: .whitespaces)),
-                  bytes > 0, bytes <= M88PhotoRules.imageLimit else {
-                throw M88PhotoError.message("안경 사진 크기가 잘못되었거나 20MB를 초과합니다.")
+                  bytes > 0, bytes <= transferLimit else {
+                throw M88PhotoError.message(sizeMessage)
             }
             if let listed = size, listed != bytes {
                 throw M88PhotoError.message("사진 목록이 전송 전에 변경됐습니다. 다시 시도해 주세요.")
             }
             size = bytes
         }
-        report("사진 한 장 수신 중")
-        let (data, code) = try await transfer("RETR " + photo.name, limit: M88PhotoRules.imageLimit, expected: size)
-        guard let data = data else { throw M88PhotoError.message("안경 사진을 열지 못했습니다. (응답 \(code))") }
-        _ = try M88PhotoRules.validateJPEG(data)
+        report(photo.isVideo ? "안경 동영상 수신 중" : "사진 한 장 수신 중")
+        let (data, code) = try await transfer("RETR " + photo.name, limit: transferLimit, expected: size)
+        guard let data = data else { throw M88PhotoError.message("안경 파일을 열지 못했습니다. (응답 \(code))") }
+        if !photo.isVideo { _ = try M88PhotoRules.validateJPEG(data) }
         // No DELE and no BLE 54 07: leave the glasses original intact.
         _ = try? await command("QUIT")
         remember(snapshot)
@@ -733,6 +750,7 @@ enum M88WiFiGateway {
 #if canImport(UIKit)
 import UIKit
 import Combine
+import AVFoundation
 
 @MainActor
 final class M88PhotoImportManager: ObservableObject {
@@ -777,21 +795,36 @@ final class M88PhotoImportManager: ObservableObject {
                 let snapshotKey = automaticDeviceID.map { "m88.photo-list.\($0.uuidString)" }
                 let previous = snapshotKey.flatMap { UserDefaults.standard.dictionary(forKey: $0) as? [String: String] }
                 let (remotePhoto, data) = try await client.fetchOne(
-                    previous: previous, requireFresh: automaticDeviceID != nil
+                    previous: previous, requireFresh: automaticDeviceID != nil, includeVideo: true
                 ) { snapshot in
                     if let snapshotKey { UserDefaults.standard.set(snapshot, forKey: snapshotKey) }
                 }
                 try Task.checkCancellation()
-                let image = try M88PhotoRules.validateJPEG(data)
                 let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
                     .appendingPathComponent("ImportedM88Photos", isDirectory: true)
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                let destination = directory.appendingPathComponent("M88-\(UUID().uuidString).jpg")
+                let fileExtension = remotePhoto.isVideo ? "mp4" : "jpg"
+                let destination = directory.appendingPathComponent("M88-\(UUID().uuidString).\(fileExtension)")
                 try data.write(to: destination, options: .atomic)
-                self.preview = UIImage(cgImage: image)
+                do {
+                    if remotePhoto.isVideo {
+                        let asset = AVURLAsset(url: destination)
+                        let tracks = try await asset.loadTracks(withMediaType: .video)
+                        let duration = try await asset.load(.duration).seconds
+                        guard !tracks.isEmpty, duration.isFinite, duration > 0 else {
+                            throw M88PhotoError.message("동영상이 완전히 저장되지 않았습니다. 녹화를 종료한 뒤 다시 가져오세요.")
+                        }
+                    } else {
+                        self.preview = UIImage(cgImage: try M88PhotoRules.validateJPEG(data))
+                    }
+                    try Task.checkCancellation()
+                } catch {
+                    try? FileManager.default.removeItem(at: destination)
+                    throw error
+                }
                 self.photoURL = destination
-                self.status = "사진 한 장 저장 완료 · \(remotePhoto.name) · \(data.count)바이트"
-                log("PHOTO JPEG 검증 및 앱 저장 완료: \(data.count)B")
+                self.status = "안경 파일 저장 완료 · \(remotePhoto.name) · \(data.count)바이트"
+                log("PHOTO \(fileExtension.uppercased()) 검증 및 앱 저장 완료: \(data.count)B")
             } catch is CancellationError {
                 self.status = "사진 가져오기를 취소했습니다."
                 log("PHOTO 사용자 취소")

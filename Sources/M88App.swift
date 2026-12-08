@@ -1132,6 +1132,31 @@ final class AssistantManager:
         startListening(apiKey: "", model: m88GeminiModelID, localAudioTest: true)
     }
 
+    func describePhoto(at url: URL, apiKey: String) {
+        guard status == .idle else { return }
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            errorMessage = "사진 설명에는 Gemini API 키가 필요합니다. 아래 API 설정에 입력해 주세요."
+            onDiagnosticLog?("사진 설명 보류: API 키 없음")
+            return
+        }
+        do {
+            let jpeg = try Data(contentsOf: url)
+            guard !jpeg.isEmpty, jpeg.count <= 10_000_000 else {
+                errorMessage = "사진 파일이 비어 있거나 10MB를 넘습니다."
+                return
+            }
+            currentApiKey = key
+            currentModel = m88GeminiModelID
+            errorMessage = ""
+            questionText = "안경으로 찍은 사진에서 무엇이 보이나요?"
+            onDiagnosticLog?("안경 사진 설명 요청 시작: JPEG \(jpeg.count)B")
+            askGemini(prompt: questionText, imageData: jpeg)
+        } catch {
+            errorMessage = "저장된 안경 사진을 읽지 못했습니다: " + error.localizedDescription
+        }
+    }
+
     func startListening(
         apiKey: String,
         model: String,
@@ -1362,7 +1387,7 @@ final class AssistantManager:
         recognitionTask = nil
     }
 
-    private func askGemini(prompt: String) {
+    private func askGemini(prompt: String, imageData: Data? = nil) {
         status = .thinking
         answerText = ""
 
@@ -1393,20 +1418,35 @@ final class AssistantManager:
             forHTTPHeaderField: "x-goog-api-key"
         )
 
-        let instruction =
-            "스마트 안경 비서로서 자연스러운 한국어 "
-            + "2~3문장으로 답해줘. "
-            + "이번 요청에는 사진이 없어 현재 눈앞의 "
-            + "장면을 볼 수 없어. "
-            + "장면을 봤다고 주장하지 마. "
-            + "질문: \(prompt)"
+        let instruction: String
+        if imageData != nil {
+            instruction =
+                "이 사진은 스마트 안경으로 찍었습니다. 사진에서 확인되는 "
+                + "사물이나 글자를 한국어 2~3문장으로 간결하게 설명해 주세요. "
+                + "불확실한 내용은 추측이라고 밝혀 주세요. 질문: \(prompt)"
+        } else {
+            instruction =
+                "스마트 안경 비서로서 자연스러운 한국어 "
+                + "2~3문장으로 답해줘. "
+                + "이번 요청에는 사진이 없어 현재 눈앞의 "
+                + "장면을 볼 수 없어. "
+                + "장면을 봤다고 주장하지 마. "
+                + "질문: \(prompt)"
+        }
 
+        var requestParts: [[String: Any]] = [["text": instruction]]
+        if let imageData = imageData {
+            requestParts.append([
+                "inline_data": [
+                    "mime_type": "image/jpeg",
+                    "data": imageData.base64EncodedString()
+                ]
+            ])
+        }
         let body: [String: Any] = [
             "contents": [
                 [
-                    "parts": [
-                        ["text": instruction]
-                    ]
+                    "parts": requestParts
                 ]
             ]
         ]
@@ -1612,6 +1652,10 @@ struct ContentView: View {
                         "API 키를 Keychain에 저장하지 못했습니다."
                 }
             }
+            .onChange(of: photoImport.photoURL) { url in
+                guard let url = url else { return }
+                assistant.describePhoto(at: url, apiKey: apiKey)
+            }
         }
     }
 
@@ -1650,6 +1694,25 @@ struct ContentView: View {
             if let image = photoImport.preview {
                 Image(uiImage: image).resizable().scaledToFit()
                     .frame(maxHeight: 320).accessibilityLabel("안경에서 받은 사진")
+            }
+            if photoImport.photoURL != nil {
+                Text("사진을 받으면 Gemini 4 Neon에 자동으로 설명을 요청합니다.")
+                    .font(.caption)
+                Text(assistant.status.rawValue).font(.caption)
+                if !assistant.answerText.isEmpty {
+                    Text(assistant.answerText).textSelection(.enabled)
+                }
+                if !assistant.errorMessage.isEmpty {
+                    Text(assistant.errorMessage)
+                        .font(.caption)
+                        .foregroundColor(.red)
+                        .textSelection(.enabled)
+                }
+                Button("이 사진 다시 설명 듣기") {
+                    guard let url = photoImport.photoURL else { return }
+                    assistant.describePhoto(at: url, apiKey: apiKey)
+                }
+                .disabled(assistant.status != .idle || photoImport.isBusy)
             }
             if let url = photoImport.photoURL {
                 ShareLink(item: url) {

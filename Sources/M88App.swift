@@ -1033,6 +1033,30 @@ final class AssistantManager:
         )
     }
 
+    private var usesPhotoPlaybackRoute = false
+
+    private func isGlassesPlaybackActive() -> Bool {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        return !outputs.isEmpty && outputs.allSatisfy {
+            let name = $0.portName.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            return ($0.portType == .bluetoothA2DP || $0.portType == .bluetoothHFP)
+                && (name == "HEADSET" || name.contains("M88"))
+        }
+    }
+
+    @MainActor
+    private func configurePhotoPlayback() async throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playback, mode: .default, options: [.duckOthers])
+        try session.setActive(true)
+        for _ in 0..<15 {
+            updateRouteText()
+            if isGlassesPlaybackActive() { return }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        throw M88PhotoError.message("안경 스피커 출력 경로가 없습니다.")
+    }
+
     private func isGlassesRouteActive() -> Bool {
         guard let identifier = selectedInputUID else {
             return false
@@ -1086,10 +1110,9 @@ final class AssistantManager:
             self.updateRouteText()
             self.onDiagnosticLog?("경로 변경: \(self.routeText)")
 
-            if (
-                self.status == .listening
-                || self.status == .speaking
-            ), !self.isGlassesRouteActive() {
+            let routeIsValid = self.status == .speaking && self.usesPhotoPlaybackRoute
+                ? self.isGlassesPlaybackActive() : self.isGlassesRouteActive()
+            if (self.status == .listening || self.status == .speaking), !routeIsValid {
                 self.status = .idle
 
                 self.silenceTimer?.invalidate()
@@ -1143,6 +1166,7 @@ final class AssistantManager:
 
     func describePhoto(at url: URL, apiKey: String) {
         guard status == .idle else { return }
+        answerText = ""
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else {
             errorMessage = "사진 설명에는 Gemini API 키가 필요합니다. 아래 API 설정에 입력해 주세요."
@@ -1579,7 +1603,7 @@ final class AssistantManager:
 
                 DispatchQueue.main.async {
                     self.answerText = cleanText
-                    self.speak(cleanText)
+                    self.speak(cleanText, photo: photoDeadline != nil)
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -1593,12 +1617,29 @@ final class AssistantManager:
         }.resume()
     }
 
-    private func speak(_ text: String) {
+    func replayPhotoAnswer() {
+        guard status == .idle, !answerText.isEmpty else { return }
+        errorMessage = ""
+        speak(answerText, photo: true)
+    }
+
+    private func speak(_ text: String, photo: Bool = false) {
         status = .preparing
         Task { @MainActor [weak self] in
             guard let self = self else { return }
             do {
-                try await self.configureGlassesAudio()
+                self.usesPhotoPlaybackRoute = false
+                if photo {
+                    do {
+                        try await self.configurePhotoPlayback()
+                        self.usesPhotoPlaybackRoute = true
+                    } catch {
+                        try await self.configureGlassesAudio()
+                    }
+                } else {
+                    try await self.configureGlassesAudio()
+                }
+                self.synthesizer.usesApplicationAudioSession = true
                 let utterance = AVSpeechUtterance(string: text)
                 utterance.voice = AVSpeechSynthesisVoice(language: "ko-KR")
                 utterance.rate = 0.52
@@ -1663,7 +1704,7 @@ struct ContentView: View {
                 }
                 .padding()
             }
-            .navigationTitle("M88 · Hydrogen")
+            .navigationTitle("M88 · Hydrogen 사진 확인")
             .onAppear {
                 lastMediaCount = ble.storedMediaFileCount
                 assistant.onDiagnosticLog = { message in
@@ -1706,6 +1747,7 @@ struct ContentView: View {
                     return
                 }
                 autoPhotoPending = true
+                photoImport.clearPreview()
                 autoPhotoStatus = "새 파일 1개 감지 · 안경 Wi-Fi를 켜는 중…"
                 ble.log("AUTO 파일 수 \(prior) → \(count): 안경 Wi-Fi 준비 시작")
                 autoPhotoTask = Task { await prepareAutomaticPhoto() }
@@ -1784,8 +1826,14 @@ struct ContentView: View {
 
     @MainActor
     private func receiveAutomaticPhoto(_ address: String) {
+        guard let deviceID = ble.connectedPeripheral?.identifier else {
+            autoPhotoStatus = "안경 연결이 끊겼습니다."
+            leaveTemporaryPhotoWiFi()
+            autoPhotoPending = false
+            return
+        }
         ble.log("AUTO 안경 Wi-Fi 경로 확인 후 사진 수신: \(address)")
-        photoImport.receive(advertisedIP: address, waitForWiFi: true) { message in
+        photoImport.receive(advertisedIP: address, waitForWiFi: true, automaticDeviceID: deviceID) { message in
             ble.log(message)
         }
     }
@@ -1859,9 +1907,13 @@ struct ContentView: View {
                         .foregroundColor(.red)
                         .textSelection(.enabled)
                 }
-                Button("이 사진 다시 설명 듣기") {
+                Button(assistant.answerText.isEmpty ? "이 사진 다시 설명 듣기" : "저장된 답변 읽기") {
                     guard let url = photoImport.photoURL else { return }
-                    assistant.describePhoto(at: url, apiKey: apiKey)
+                    if assistant.answerText.isEmpty {
+                        assistant.describePhoto(at: url, apiKey: apiKey)
+                    } else {
+                        assistant.replayPhotoAnswer()
+                    }
                 }
                 .disabled(assistant.status != .idle || photoImport.isBusy)
             }

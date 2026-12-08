@@ -139,10 +139,39 @@ struct M88RemotePhoto {
     let name: String
     let size: Int?
     let modified: String?
+
+    var listingFingerprint: String {
+        "\(size.map(String.init) ?? "?")|\(modified ?? "?")"
+    }
 }
 
 enum M88PhotoRules {
     static let imageLimit = 20 * 1024 * 1024
+
+    static func listingDate(_ value: String, as format: String) -> Date? {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = format
+        return formatter.date(from: value)
+    }
+
+    static func ftpTimestamp(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyyMMddHHmmss"
+        return formatter.string(from: date)
+    }
+
+    static func latestPhoto(_ photos: [M88RemotePhoto]) -> M88RemotePhoto? {
+        photos.max {
+            let left = $0.modified ?? ""
+            let right = $1.modified ?? ""
+            if left != right { return left < right }
+            return $0.name.compare($1.name, options: .numeric) == .orderedAscending
+        }
+    }
 
     static func isLocalIPv4(_ host: String, allowLoopback: Bool = false) -> Bool {
         let parts = host.split(separator: ".", omittingEmptySubsequences: false)
@@ -209,7 +238,9 @@ enum M88PhotoRules {
                     switch pair[0].lowercased() {
                     case "type": isFile = pair[1].lowercased() == "file"
                     case "size": size = Int(pair[1])
-                    case "modify": modified = String(pair[1])
+                    case "modify":
+                        let value = String(pair[1].prefix(14))
+                        if value.count == 14, value.allSatisfy(\.isNumber) { modified = value }
                     default: break
                     }
                 }
@@ -220,11 +251,26 @@ enum M88PhotoRules {
                 if fields.count == 9, fields[0].first == "-" {
                     size = Int(fields[4])
                     name = String(fields[8])
+                    let day = "\(fields[5]) \(fields[6])"
+                    let utc = Calendar(identifier: .gregorian)
+                    let year = utc.component(.year, from: Date())
+                    if fields[7].contains(":") {
+                        if var date = listingDate("\(day) \(year) \(fields[7])", as: "MMM d yyyy HH:mm") {
+                            if date > Date().addingTimeInterval(86400),
+                               let lastYear = utc.date(byAdding: .year, value: -1, to: date) { date = lastYear }
+                            modified = ftpTimestamp(date)
+                        }
+                    } else if let date = listingDate("\(day) \(fields[7])", as: "MMM d yyyy") {
+                        modified = ftpTimestamp(date)
+                    }
                 } else {
                     let dos = line.split(maxSplits: 3, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
                     guard dos.count == 4, let bytes = Int(dos[2]) else { return nil }
                     size = bytes
                     name = String(dos[3])
+                    if let date = listingDate("\(dos[0]) \(dos[1])", as: "MM-dd-yy hh:mma") {
+                        modified = ftpTimestamp(date)
+                    }
                 }
             } else {
                 name = line // NLST: do not trim legitimate filename spaces.
@@ -370,7 +416,8 @@ final class M88PhotoFTP {
         return (payload, final.code)
     }
 
-    func fetchOne() async throws -> (M88RemotePhoto, Data) {
+    func fetchOne(previous: [String: String]? = nil, requireFresh: Bool = false,
+                  remember: ([String: String]) -> Void = { _ in }) async throws -> (M88RemotePhoto, Data) {
         defer { control.close() }
         report("안경 파일 서버 연결 중")
         try await control.open()
@@ -395,12 +442,47 @@ final class M88PhotoFTP {
                 throw M88PhotoError.message("안경 파일 목록 조회에 실패했습니다. (응답 \(code))")
             }
         }
-        guard let photo = candidates.sorted(by: {
-            if let left = $0.modified, let right = $1.modified, left != right { return left > right }
-            return $0.name.compare($1.name, options: .numeric) == .orderedDescending
-        }).first else {
+        guard !candidates.isEmpty else {
             throw M88PhotoError.message("안경의 기본 폴더에서 JPEG 사진을 찾지 못했습니다. 촬영음이 나는 사진 한 장을 찍은 뒤 다시 시도해 주세요.")
         }
+        // Preserve the raw listing fingerprints so comparisons use the same metadata each time.
+        let snapshot = Dictionary(candidates.map { ($0.name, $0.listingFingerprint) },
+                                  uniquingKeysWith: { first, _ in first })
+        var eligible = candidates
+        if requireFresh, let previous {
+            eligible = candidates.filter { previous[$0.name] != $0.listingFingerprint }
+        }
+        // MDTM gives second precision and can supply a date for bare filenames from NLST.
+        if eligible.count > 1, eligible.count <= 32 {
+            for index in eligible.indices {
+                if let modified = eligible[index].modified, !modified.hasSuffix("00") { continue }
+                let item = eligible[index]
+                let reply = try await command("MDTM " + item.name)
+                if [500, 501, 502, 504].contains(reply.code) { break }
+                guard reply.code == 213 else { continue }
+                let value = String(reply.text.dropFirst(4).prefix(14))
+                if value.count == 14, value.allSatisfy(\.isNumber) {
+                    eligible[index] = M88RemotePhoto(name: item.name, size: item.size, modified: value)
+                }
+            }
+        }
+        guard let photo = M88PhotoRules.latestPhoto(eligible) else {
+            throw M88PhotoError.message("아직 새 사진이 목록에 나타나지 않았습니다. 잠시 뒤 한 장 더 찍어 주세요.")
+        }
+        if requireFresh, previous == nil {
+            let now = Date()
+            let wallClock = now.addingTimeInterval(Double(TimeZone.current.secondsFromGMT(for: now)))
+            let dated = photo.modified.flatMap { M88PhotoRules.listingDate($0, as: "yyyyMMddHHmmss") }
+            let recent = dated.map {
+                abs($0.timeIntervalSince(now)) <= 180 || abs($0.timeIntervalSince(wallClock)) <= 180
+            } ?? false
+            let tied = eligible.filter { $0.modified == photo.modified }.count > 1
+            guard recent, !tied else {
+                remember(snapshot)
+                throw M88PhotoError.message("기존 사진 목록을 확인했습니다. 안경 앞쪽 버튼을 한 번 더 누르면 새로 추가된 사진을 가져옵니다.")
+            }
+        }
+        report("선택한 안경 사진: \(photo.name) · 수정 시각 \(photo.modified ?? "정보 없음")")
         var size = photo.size
         let sizeReply = try await command("SIZE " + photo.name)
         if sizeReply.code == 213 {
@@ -419,6 +501,7 @@ final class M88PhotoFTP {
         _ = try M88PhotoRules.validateJPEG(data)
         // No DELE and no BLE 54 07: leave the glasses original intact.
         _ = try? await command("QUIT")
+        remember(snapshot)
         return (photo, data)
     }
 }
@@ -504,10 +587,16 @@ final class M88PhotoImportManager: ObservableObject {
     @Published private(set) var photoURL: URL?
     private var task: Task<Void, Never>?
 
-    func receive(advertisedIP: String?, waitForWiFi: Bool = false,
+    func clearPreview() {
+        preview = nil
+        photoURL = nil
+    }
+
+    func receive(advertisedIP: String?, waitForWiFi: Bool = false, automaticDeviceID: UUID? = nil,
                  log: @escaping (String) -> Void) {
         guard !isBusy else { return }
         isBusy = true
+        clearPreview()
         status = "안경 Wi-Fi 연결 주소 확인 중…"
         task = Task { [weak self] in
             guard let self = self else { return }
@@ -530,7 +619,13 @@ final class M88PhotoImportManager: ObservableObject {
                 let client = try M88PhotoFTP(host: host) { [weak self] text in
                     Task { @MainActor in self?.status = text; log("PHOTO " + text) }
                 }
-                let (_, data) = try await client.fetchOne()
+                let snapshotKey = automaticDeviceID.map { "m88.photo-list.\($0.uuidString)" }
+                let previous = snapshotKey.flatMap { UserDefaults.standard.dictionary(forKey: $0) as? [String: String] }
+                let (remotePhoto, data) = try await client.fetchOne(
+                    previous: previous, requireFresh: automaticDeviceID != nil
+                ) { snapshot in
+                    if let snapshotKey { UserDefaults.standard.set(snapshot, forKey: snapshotKey) }
+                }
                 try Task.checkCancellation()
                 let image = try M88PhotoRules.validateJPEG(data)
                 let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -540,7 +635,7 @@ final class M88PhotoImportManager: ObservableObject {
                 try data.write(to: destination, options: .atomic)
                 self.preview = UIImage(cgImage: image)
                 self.photoURL = destination
-                self.status = "사진 한 장 저장 완료 · \(data.count)바이트. 안경 원본은 유지됩니다."
+                self.status = "사진 한 장 저장 완료 · \(remotePhoto.name) · \(data.count)바이트"
                 log("PHOTO JPEG 검증 및 앱 저장 완료: \(data.count)B")
             } catch is CancellationError {
                 self.status = "사진 가져오기를 취소했습니다."

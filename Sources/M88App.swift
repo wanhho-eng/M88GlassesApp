@@ -256,7 +256,10 @@ final class BLEManager:
     // WheatAi 1.0.35 SDK의 getMediaFileState: 33F3에 54 05 + 18개의 00.
     // 파일 개수 조회만 수행하며 촬영·삭제·다운로드 완료 명령은 보내지 않습니다.
     func queryStoredMediaFiles() {
-        guard !isQueryingMediaFiles, !isOpeningPhotoWiFi, !controlWritePending else { return }
+        guard !isQueryingMediaFiles, !isOpeningPhotoWiFi, !controlWritePending else {
+            mediaFileQueryText = "다른 안경 명령을 처리 중입니다. 잠시 뒤 다시 눌러 주세요."
+            return
+        }
         guard canQueryMediaFiles,
               let peripheral = connectedPeripheral,
               peripheral.state == .connected,
@@ -283,6 +286,7 @@ final class BLEManager:
 
         let timeout = DispatchWorkItem { [weak self] in
             guard let self = self, self.isQueryingMediaFiles else { return }
+            self.controlWritePending = false
             self.finishMediaFileQuery("조회 응답 대기 시간이 지났습니다. 진단 로그를 공유해 주세요.")
         }
         mediaFileQueryTimeout = timeout
@@ -294,7 +298,12 @@ final class BLEManager:
     // WheatAi SDK openWifiApMode: 20 bytes, 54 13 01 followed by 17 zeroes.
     // No undocumented AP-off or download-complete command is sent.
     func openPhotoWiFi() {
-        guard !isOpeningPhotoWiFi, !isQueryingMediaFiles, !controlWritePending,
+        guard !isOpeningPhotoWiFi, !isQueryingMediaFiles, !controlWritePending else {
+            photoWiFiText = "다른 안경 명령을 처리 중입니다. 잠시 뒤 다시 눌러 주세요."
+            log("PHOTO Wi-Fi 재시도 대기: BLE 명령 처리 중")
+            return
+        }
+        guard
               canQueryMediaFiles,
               let peripheral = connectedPeripheral, peripheral.state == .connected,
               let characteristic = mediaControlCharacteristic,
@@ -315,6 +324,7 @@ final class BLEManager:
         photoWiFiTimeout?.cancel()
         let timeout = DispatchWorkItem { [weak self] in
             guard let self = self, self.isOpeningPhotoWiFi else { return }
+            self.controlWritePending = false
             self.finishPhotoWiFi("안경 Wi-Fi 준비 응답이 없습니다. 진단 로그를 공유해 주세요.")
         }
         photoWiFiTimeout = timeout
@@ -343,6 +353,9 @@ final class BLEManager:
         guard bytes.count >= 2, bytes[0] == 0x54 else { return false }
         if bytes[1] == 0x13 {
             guard bytes.count >= 3 else { return true }
+            // Some M88 firmware sends the AP result without a GATT write callback.
+            // A received result completes this write so the button can be tried again.
+            controlWritePending = false
             if bytes[2] == 1 {
                 photoWiFiReady = true
                 finishPhotoWiFi("Wi-Fi 준비 알림 수신. 아이폰 설정 → Wi-Fi에서 안경 네트워크에 연결한 뒤 돌아와 주세요.")
@@ -407,6 +420,7 @@ final class BLEManager:
             | (UInt32(bytes[5]) << 24)
         storedMediaFileCount = count
         if isQueryingMediaFiles {
+            controlWritePending = false
             finishMediaFileQuery("조회 후 파일 수 알림 수신: \(count)개")
         } else {
             log("저장 파일 수 알림: \(count)개 (사진·영상·녹음 등을 포함할 수 있습니다.)")

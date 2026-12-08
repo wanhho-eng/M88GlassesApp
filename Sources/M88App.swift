@@ -1181,17 +1181,14 @@ final class AssistantManager:
             return
         }
         do {
-            let jpeg = try Data(contentsOf: url)
-            guard !jpeg.isEmpty, jpeg.count <= 10_000_000 else {
-                errorMessage = "사진 파일이 비어 있거나 10MB를 넘습니다."
-                return
-            }
+            let media = try readGeminiMedia(at: url)
             currentApiKey = key
             currentModel = m88GeminiModelID
             errorMessage = ""
-            questionText = "안경으로 찍은 사진에서 무엇이 보이나요?"
-            onDiagnosticLog?("안경 사진 설명 요청 시작: JPEG \(jpeg.count)B")
-            askGemini(prompt: questionText, imageData: jpeg)
+            questionText = media.mimeType == "video/mp4"
+                ? "이 동영상에서 무엇이 보이고 어떤 일이 일어나나요?"
+                : "안경으로 찍은 사진에서 무엇이 보이나요?"
+            askGemini(prompt: questionText, media: media)
         } catch {
             errorMessage = "저장된 안경 사진을 읽지 못했습니다: " + error.localizedDescription
         }
@@ -1410,14 +1407,10 @@ final class AssistantManager:
         }
         if let url = voiceQuestionPhotoURL {
             do {
-                let image = try Data(contentsOf: url)
-                guard !image.isEmpty, image.count <= 10_000_000 else {
-                    throw M88PhotoError.message("사진 크기가 설명 가능한 범위를 벗어났습니다.")
-                }
-                askGemini(prompt: prompt, imageData: image)
+                askGemini(prompt: prompt, media: try readGeminiMedia(at: url))
             } catch {
                 status = .idle
-                errorMessage = "질문에 사용할 사진을 읽지 못했습니다: " + error.localizedDescription
+                errorMessage = "질문에 사용할 파일을 읽지 못했습니다: " + error.localizedDescription
             }
         } else {
             askGemini(prompt: prompt)
@@ -1443,7 +1436,15 @@ final class AssistantManager:
         recognitionTask = nil
     }
 
-    private func askGemini(prompt: String, imageData: Data? = nil) {
+    private func readGeminiMedia(at url: URL) throws -> (data: Data, mimeType: String) {
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        guard !data.isEmpty, data.count <= M88PhotoRules.inlineMediaLimit else {
+            throw M88PhotoError.message("사진이나 동영상은 10MB 이하여야 합니다.")
+        }
+        return (data, M88PhotoRules.isMP4Name(url.lastPathComponent) ? "video/mp4" : "image/jpeg")
+    }
+
+    private func askGemini(prompt: String, media: (data: Data, mimeType: String)? = nil) {
         status = .thinking
         answerText = ""
 
@@ -1475,7 +1476,11 @@ final class AssistantManager:
         )
 
         let instruction: String
-        if imageData != nil {
+        if media?.mimeType == "video/mp4" {
+            instruction =
+                "스마트 안경으로 찍은 동영상입니다. 영상에서 실제로 보이는 사물과 어떤 움직임이나 변화가 일어나는지 "
+                + "질문에 맞춰 한국어 2~3문장으로 설명해 주세요. 영상에 없는 내용은 단정하지 마세요. 질문: \(prompt)"
+        } else if media != nil {
             instruction =
                 "이 사진은 스마트 안경으로 찍었습니다. 사진에서 확인되는 "
                 + "사물이나 글자를 한국어 2~3문장으로 간결하게 설명해 주세요. "
@@ -1491,11 +1496,11 @@ final class AssistantManager:
         }
 
         var requestParts: [[String: Any]] = [["text": instruction]]
-        if let imageData = imageData {
+        if let media {
             requestParts.append([
                 "inline_data": [
-                    "mime_type": "image/jpeg",
-                    "data": imageData.base64EncodedString()
+                    "mime_type": media.mimeType,
+                    "data": media.data.base64EncodedString()
                 ]
             ])
         }
@@ -1518,8 +1523,8 @@ final class AssistantManager:
             return
         }
 
-        if imageData != nil {
-            onDiagnosticLog?("사진 설명 요청 · 셀룰러 전용 연결")
+        if let media {
+            onDiagnosticLog?("설명 요청 · \(media.mimeType) \(media.data.count)B · 셀룰러 전용 연결")
         }
         requestGemini(request)
     }
@@ -1741,6 +1746,7 @@ struct ContentView: View {
     @State private var autoPhotoTask: Task<Void, Never>?
     @State private var temporaryPhotoSSID: String?
     @State private var postPhotoWiFiNotice = ""
+    @State private var videoPlayer: AVPlayer?
 
     private let modelName = m88GeminiModelID
 
@@ -1764,7 +1770,7 @@ struct ContentView: View {
                 }
                 .padding()
             }
-            .navigationTitle("M88 · AI 비서 자동")
+            .navigationTitle("M88 · 사진·동영상 비서")
             .onAppear {
                 lastMediaCount = ble.storedMediaFileCount
                 assistant.onDiagnosticLog = { message in
@@ -1821,14 +1827,18 @@ struct ContentView: View {
             }
             .onChange(of: photoImport.status) { status in
                 if !photoImport.isBusy && autoPhotoPending
-                    && !status.hasPrefix("사진 한 장 저장 완료") {
+                    && !status.hasPrefix("안경 파일 저장 완료") {
                     autoPhotoStatus = "자동 가져오기에 실패했습니다: " + photoImport.status
                     leaveTemporaryPhotoWiFi()
                     autoPhotoPending = false
                 }
             }
             .onChange(of: photoImport.photoURL) { url in
+                videoPlayer?.pause()
+                videoPlayer = nil
                 guard let url = url else { return }
+                let isVideo = M88PhotoRules.isMP4Name(url.lastPathComponent)
+                if isVideo { videoPlayer = AVPlayer(url: url) }
                 let shouldListen = autoPhotoPending
                 if shouldListen {
                     if temporaryPhotoSSID != nil {
@@ -1837,7 +1847,9 @@ struct ContentView: View {
                     } else {
                         postPhotoWiFiNotice = "설정에서 직접 연결한 안경 Wi-Fi는 앱이 해제할 수 없습니다. 다른 앱의 인터넷이 끊기면 안경 Wi-Fi 연결을 해제해 주세요."
                     }
-                    autoPhotoStatus = "사진을 받았습니다. ‘듣는 중’이 뜨면 안경에 질문해 주세요."
+                    autoPhotoStatus = isVideo
+                        ? "동영상을 받았습니다. ‘듣는 중’이 뜨면 무엇이 보이는지 물어보세요."
+                        : "사진을 받았습니다. ‘듣는 중’이 뜨면 안경에 질문해 주세요."
                     autoPhotoPending = false
                 }
                 if shouldListen {
@@ -1931,10 +1943,10 @@ struct ContentView: View {
 
     private var photoImportSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("안경 사진 한 장 가져오기").font(.headline)
-            Toggle("안경 버튼 촬영 후 자동 가져오기 시험", isOn: $autoPhotoEnabled)
+            Text("안경 사진·동영상 가져오기").font(.headline)
+            Toggle("촬영 후 자동 가져오기", isOn: $autoPhotoEnabled)
             Text(autoPhotoStatus).font(.caption).textSelection(.enabled)
-            Text("앱을 켜 두고 안경 앞쪽 버튼을 한 번 누르세요. iOS에서 안경 Wi-Fi 연결을 요청하면 허용해 주세요.")
+            Text("사진은 앞 버튼 한 번. 동영상은 뒤 버튼으로 촬영을 시작하고 다시 눌러 끝내세요. 10MB 이하의 짧은 MP4를 가져올 수 있습니다.")
                 .font(.caption).foregroundColor(.secondary)
             Button(ble.isOpeningPhotoWiFi ? "안경 Wi-Fi 준비 중…" : "① 안경 Wi-Fi 켜기") {
                 ble.openPhotoWiFi()
@@ -1954,7 +1966,7 @@ struct ContentView: View {
                 Text("제조사 기본 Wi-Fi 암호: 12345678").textSelection(.enabled)
                 Text("인터넷 연결 없음으로 표시될 수 있습니다. 안경 Wi-Fi에 연결한 뒤 이 앱으로 돌아와 주세요.")
                     .font(.caption).foregroundColor(.secondary)
-                Button("③ 연결했어요 · 사진 한 장 받기") {
+                Button("③ 연결했어요 · 최신 파일 받기") {
                     photoImport.receive(advertisedIP: ble.photoServerIP) { message in ble.log(message) }
                 }
                 .buttonStyle(.borderedProminent)
@@ -1969,11 +1981,16 @@ struct ContentView: View {
                 Image(uiImage: image).resizable().scaledToFit()
                     .frame(maxHeight: 320).accessibilityLabel("안경에서 받은 사진")
             }
+            if let videoPlayer, assistant.status == .idle {
+                VideoPlayer(player: videoPlayer)
+                    .frame(height: 220)
+                    .accessibilityLabel("안경에서 받은 동영상")
+            }
             if photoImport.photoURL != nil {
                 if !postPhotoWiFiNotice.isEmpty {
                     Text(postPhotoWiFiNotice).font(.caption).foregroundColor(.secondary)
                 }
-                Text("안경에 ‘이게 뭐야?’라고 물으면 이 사진과 질문을 함께 보냅니다.")
+                Text("안경에 질문하면 받은 사진 또는 동영상과 질문을 함께 보냅니다.")
                     .font(.caption)
                 Text(assistant.status.rawValue).font(.caption)
                 if !assistant.answerText.isEmpty {
@@ -1995,7 +2012,7 @@ struct ContentView: View {
                         .foregroundColor(.red)
                         .textSelection(.enabled)
                 }
-                Button(assistant.answerText.isEmpty ? "이 사진 다시 설명 듣기" : "저장된 답변 읽기") {
+                Button(assistant.answerText.isEmpty ? "받은 파일 설명 듣기" : "저장된 답변 읽기") {
                     guard let url = photoImport.photoURL else { return }
                     if assistant.answerText.isEmpty {
                         assistant.describePhoto(at: url, apiKey: apiKey)
@@ -2007,10 +2024,10 @@ struct ContentView: View {
             }
             if let url = photoImport.photoURL {
                 ShareLink(item: url) {
-                    Label("받은 사진 공유·저장", systemImage: "square.and.arrow.up")
+                    Label("받은 파일 공유·저장", systemImage: "square.and.arrow.up")
                 }
             }
-            Text("안경에 저장된 JPEG 사진 한 장을 가져옵니다. 방금 촬영한 사진인지는 미리보기로 확인해 주세요. 안경 원본은 삭제하지 않습니다.")
+            Text("가져온 안경 파일은 미리보기에서 확인할 수 있습니다.")
                 .font(.caption).foregroundColor(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -2315,7 +2332,7 @@ struct ContentView: View {
                 : .blue
             )
             .disabled(assistant.status == .preparing || assistant.status == .thinking)
-            Text(photoImport.photoURL == nil ? "안경 마이크로 일반 질문을 합니다." : "안경 마이크의 질문과 현재 사진을 함께 사용합니다.")
+            Text(photoImport.photoURL == nil ? "안경 마이크로 일반 질문을 합니다." : "안경 마이크의 질문과 현재 사진 또는 동영상을 함께 사용합니다.")
                 .font(.caption).foregroundColor(.secondary)
 
             if !assistant.errorMessage.isEmpty {

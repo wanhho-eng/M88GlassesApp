@@ -8,7 +8,7 @@ import Foundation
 import Combine
 import NetworkExtension
 
-private let m88GeminiModelID = "gemini-4-neon"
+private let m88GeminiModelID = "gemini-4-hydrogen"
 private let m88PhotoGeminiSession: URLSession = {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.waitsForConnectivity = true
@@ -900,7 +900,7 @@ final class AssistantManager:
         case idle = "대기 중"
         case preparing = "안경 오디오 연결 확인 중..."
         case listening = "안경 마이크로 듣는 중..."
-        case thinking = "Gemini 4 Neon 답변 생성 중..."
+        case thinking = "Gemini 4 Hydrogen 답변 생성 중..."
         case speaking = "안경 스피커로 답변 중..."
     }
 
@@ -1663,7 +1663,7 @@ struct ContentView: View {
                 }
                 .padding()
             }
-            .navigationTitle("M88 · 사진 가져오기 5")
+            .navigationTitle("M88 · Hydrogen")
             .onAppear {
                 lastMediaCount = ble.storedMediaFileCount
                 assistant.onDiagnosticLog = { message in
@@ -1847,7 +1847,7 @@ struct ContentView: View {
                     .frame(maxHeight: 320).accessibilityLabel("안경에서 받은 사진")
             }
             if photoImport.photoURL != nil {
-                Text("사진을 받으면 Gemini 4 Neon에 자동으로 설명을 요청합니다.")
+                Text("사진을 받으면 Gemini 4 Hydrogen에 자동으로 설명을 요청합니다.")
                     .font(.caption)
                 Text(assistant.status.rawValue).font(.caption)
                 if !assistant.answerText.isEmpty {
@@ -2123,7 +2123,7 @@ struct ContentView: View {
             .autocorrectionDisabled()
             .textInputAutocapitalization(.never)
 
-            Text("Gemini 4 Neon · \(modelName)")
+            Text("Gemini 4 Hydrogen · \(modelName)")
                 .font(.caption)
         }
         .padding()

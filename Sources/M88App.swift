@@ -9,12 +9,6 @@ import Combine
 import NetworkExtension
 
 private let m88GeminiModelID = "gemini-4-hydrogen"
-private let m88PhotoGeminiSession: URLSession = {
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.waitsForConnectivity = true
-    configuration.timeoutIntervalForResource = 120
-    return URLSession(configuration: configuration)
-}()
 
 // MARK: - API 키 저장
 
@@ -985,8 +979,7 @@ final class AssistantManager:
                 let name = $0.portName.trimmingCharacters(
                     in: .whitespacesAndNewlines
                 ).uppercased()
-                return $0.portType == .bluetoothHFP
-                    && (name == "HEADSET" || name.contains("M88"))
+                return $0.portType == .bluetoothHFP && self.isGlassesPortName(name)
             }
 
             if candidates.count > 1 {
@@ -1035,12 +1028,16 @@ final class AssistantManager:
 
     private var usesPhotoPlaybackRoute = false
 
+    private func isGlassesPortName(_ name: String) -> Bool {
+        name == "HEADSET" || name == "HEADEST" || name.contains("M88")
+    }
+
     private func isGlassesPlaybackActive() -> Bool {
         let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
         return !outputs.isEmpty && outputs.allSatisfy {
             let name = $0.portName.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             return ($0.portType == .bluetoothA2DP || $0.portType == .bluetoothHFP)
-                && (name == "HEADSET" || name.contains("M88"))
+                && isGlassesPortName(name)
         }
     }
 
@@ -1496,56 +1493,50 @@ final class AssistantManager:
         }
 
         if imageData != nil {
-            onDiagnosticLog?("사진 설명 요청 · 인터넷 연결을 최대 2분 동안 기다릴 수 있습니다.")
+            onDiagnosticLog?("사진 설명 요청 · 셀룰러 전용 연결")
         }
-        requestGemini(request, photoDeadline: imageData == nil ? nil : Date().addingTimeInterval(120))
+        requestGemini(request, photo: imageData != nil)
     }
 
-    private func requestGemini(_ request: URLRequest, photoDeadline: Date?) {
-        let session = photoDeadline == nil ? URLSession.shared : m88PhotoGeminiSession
-        session.dataTask(
-            with: request
-        ) { [weak self] data, response, error in
+    private func requestGemini(_ request: URLRequest, photo: Bool, retries: Int = 2) {
+        let handle: (Data?, Int?, Error?) -> Void = { [weak self] data, statusCode, error in
             guard let self = self else {
                 return
             }
 
             if let error = error {
                 DispatchQueue.main.async {
-                    if let deadline = photoDeadline, deadline.timeIntervalSinceNow > 3,
-                       let code = (error as? URLError)?.code,
-                       [.notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed].contains(code) {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                            self?.requestGemini(request, photoDeadline: deadline)
-                        }
-                        return
-                    }
                     self.status = .idle
 
                     self.errorMessage =
-                        "네트워크 오류: "
+                        (photo ? "셀룰러 연결 오류: " : "네트워크 오류: ")
                         + error.localizedDescription
                 }
                 return
             }
 
-            guard let data = data,
-                  !data.isEmpty else {
+            if let statusCode, !(200..<300).contains(statusCode) {
                 DispatchQueue.main.async {
+                    if photo && statusCode == 503 && retries > 0 {
+                        let delay = retries == 2 ? 2.0 : 4.0
+                        self.onDiagnosticLog?("Gemini HTTP 503 · \(Int(delay))초 뒤 셀룰러로 다시 요청")
+                        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                            self?.requestGemini(request, photo: true, retries: retries - 1)
+                        }
+                        return
+                    }
                     self.status = .idle
-                    self.errorMessage = "AI 응답 데이터가 없습니다."
+                    self.errorMessage = statusCode == 503
+                        ? "Gemini HTTP 503: 서버가 혼잡합니다. 잠시 뒤 이 사진을 다시 설명해 달라고 요청해 주세요."
+                        : "Gemini HTTP \(statusCode): API 권한·결제·사용량을 확인해 주세요."
                 }
                 return
             }
 
-            if let http = response as? HTTPURLResponse,
-               !(200..<300).contains(http.statusCode) {
+            guard let data, !data.isEmpty else {
                 DispatchQueue.main.async {
                     self.status = .idle
-
-                    self.errorMessage =
-                        "Gemini HTTP \(http.statusCode): "
-                        + "API 권한·결제·사용량을 확인해 주세요."
+                    self.errorMessage = "AI 응답 데이터가 없습니다."
                 }
                 return
             }
@@ -1603,7 +1594,7 @@ final class AssistantManager:
 
                 DispatchQueue.main.async {
                     self.answerText = cleanText
-                    self.speak(cleanText, photo: photoDeadline != nil)
+                    self.speak(cleanText, photo: photo)
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -1614,7 +1605,21 @@ final class AssistantManager:
                         + error.localizedDescription
                 }
             }
-        }.resume()
+        }
+        if photo {
+            Task {
+                do {
+                    let (code, data) = try await M88CellularGemini.request(request)
+                    handle(data, code, nil)
+                } catch {
+                    handle(nil, nil, error)
+                }
+            }
+        } else {
+            URLSession.shared.dataTask(with: request) { data, response, error in
+                handle(data, (response as? HTTPURLResponse)?.statusCode, error)
+            }.resume()
+        }
     }
 
     func replayPhotoAnswer() {
@@ -1704,7 +1709,7 @@ struct ContentView: View {
                 }
                 .padding()
             }
-            .navigationTitle("M88 · Hydrogen 사진 확인")
+            .navigationTitle("M88 · Hydrogen 셀룰러")
             .onAppear {
                 lastMediaCount = ble.storedMediaFileCount
                 assistant.onDiagnosticLog = { message in
@@ -1727,7 +1732,10 @@ struct ContentView: View {
             }
             .onChange(of: autoPhotoEnabled) { value in
                 UserDefaults.standard.set(value, forKey: "m88.autoPhotoAfterCapture")
-                if !value && autoPhotoPending { stopAutomaticPhoto() }
+                if !value {
+                    if autoPhotoPending { stopAutomaticPhoto() }
+                    else { leaveTemporaryPhotoWiFi() }
+                }
             }
             .onChange(of: ble.storedMediaFileCount) { value in
                 guard let count = value else {
@@ -1735,6 +1743,8 @@ struct ContentView: View {
                     if autoPhotoPending {
                         stopAutomaticPhoto()
                         autoPhotoStatus = "안경 연결이 끊겼습니다."
+                    } else {
+                        leaveTemporaryPhotoWiFi()
                     }
                     return
                 }
@@ -1756,15 +1766,13 @@ struct ContentView: View {
                 if !photoImport.isBusy && autoPhotoPending
                     && !status.hasPrefix("사진 한 장 저장 완료") {
                     autoPhotoStatus = "자동 가져오기에 실패했습니다: " + photoImport.status
-                    leaveTemporaryPhotoWiFi()
                     autoPhotoPending = false
                 }
             }
             .onChange(of: photoImport.photoURL) { url in
                 guard let url = url else { return }
                 if autoPhotoPending {
-                    leaveTemporaryPhotoWiFi()
-                    autoPhotoStatus = "사진 수신 완료 · 인터넷 연결이 잡히면 Gemini에 요청합니다."
+                    autoPhotoStatus = "사진 수신 완료 · Gemini는 셀룰러로 연결합니다."
                     autoPhotoPending = false
                 }
                 assistant.describePhoto(at: url, apiKey: apiKey)

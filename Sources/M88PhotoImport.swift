@@ -424,6 +424,41 @@ final class M88PhotoFTP {
 }
 
 enum M88WiFiGateway {
+    static func waitFor(_ expectedAddress: String, seconds: Double = 45) async throws -> String {
+        guard M88PhotoRules.isLocalIPv4(expectedAddress) else {
+            throw M88PhotoError.message("안경 파일 서버 주소가 올바르지 않습니다.")
+        }
+        let monitor = NWPathMonitor(requiredInterfaceType: .wifi)
+        let once = M88Once<String>()
+        return try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                once.install(continuation)
+                once.arm(seconds: seconds) {
+                    once.finish(.failure(M88PhotoError.message(
+                        "안경 Wi-Fi에 자동 연결되지 않았습니다. 아이폰 설정 → Wi-Fi에서 안경 네트워크를 선택해 주세요.")))
+                    monitor.cancel()
+                }
+                monitor.pathUpdateHandler = { path in
+                    let gateways = path.gateways.compactMap { endpoint -> String? in
+                        if case .hostPort(let host, _) = endpoint {
+                            let address = "\(host)"
+                            return M88PhotoRules.isLocalIPv4(address) ? address : nil
+                        }
+                        return nil
+                    }
+                    if gateways.contains(expectedAddress) {
+                        once.finish(.success(expectedAddress))
+                        monitor.cancel()
+                    }
+                }
+                monitor.start(queue: DispatchQueue(label: "M88.photo.wait-for-wifi"))
+            }
+        }, onCancel: {
+            once.finish(.failure(CancellationError()))
+            monitor.cancel()
+        })
+    }
+
     static func find() async throws -> String {
         let monitor = NWPathMonitor(requiredInterfaceType: .wifi)
         let once = M88Once<String>()
@@ -469,7 +504,8 @@ final class M88PhotoImportManager: ObservableObject {
     @Published private(set) var photoURL: URL?
     private var task: Task<Void, Never>?
 
-    func receive(advertisedIP: String?, log: @escaping (String) -> Void) {
+    func receive(advertisedIP: String?, waitForWiFi: Bool = false,
+                 log: @escaping (String) -> Void) {
         guard !isBusy else { return }
         isBusy = true
         status = "안경 Wi-Fi 연결 주소 확인 중…"
@@ -478,7 +514,13 @@ final class M88PhotoImportManager: ObservableObject {
             defer { self.isBusy = false; self.task = nil }
             do {
                 let host: String
-                if let address = advertisedIP, M88PhotoRules.isLocalIPv4(address) {
+                if waitForWiFi {
+                    guard let address = advertisedIP else {
+                        throw M88PhotoError.message("안경 파일 서버 주소를 확인하지 못했습니다.")
+                    }
+                    status = "안경 Wi-Fi 연결 대기 중…"
+                    host = try await M88WiFiGateway.waitFor(address)
+                } else if let address = advertisedIP, M88PhotoRules.isLocalIPv4(address) {
                     host = address
                 } else {
                     host = try await M88WiFiGateway.find()

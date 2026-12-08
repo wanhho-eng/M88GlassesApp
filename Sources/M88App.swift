@@ -9,7 +9,8 @@ import Foundation
 import Combine
 import NetworkExtension
 
-private let m88GeminiModelID = "gemini-4-hydrogen"
+private let m88GeminiModelID = "gemini-3.8-flash"
+private let m88GeminiFallbackModelID = "gemini-4-hydrogen"
 
 // MARK: - API 키 저장
 
@@ -895,7 +896,7 @@ final class AssistantManager:
         case idle = "대기 중"
         case preparing = "안경 오디오 연결 확인 중..."
         case listening = "안경 마이크로 듣는 중..."
-        case thinking = "Gemini 4 Hydrogen 답변 생성 중..."
+        case thinking = "Gemini 답변 생성 중…"
         case speaking = "안경 스피커로 답변 중..."
     }
 
@@ -1523,7 +1524,7 @@ final class AssistantManager:
         requestGemini(request)
     }
 
-    private func requestGemini(_ request: URLRequest, retries: Int = 2) {
+    private func requestGemini(_ request: URLRequest, canSwitchModel: Bool = true) {
         let handle: (Data?, Int?, Error?) -> Void = { [weak self] data, statusCode, error in
             guard let self = self else {
                 return
@@ -1542,17 +1543,20 @@ final class AssistantManager:
 
             if let statusCode, !(200..<300).contains(statusCode) {
                 DispatchQueue.main.async {
-                    if statusCode == 503 && retries > 0 {
-                        let delay = retries == 2 ? 2.0 : 4.0
-                        self.onDiagnosticLog?("Gemini HTTP 503 · \(Int(delay))초 뒤 셀룰러로 다시 요청")
-                        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                            self?.requestGemini(request, retries: retries - 1)
+                    if statusCode == 503, canSwitchModel,
+                       let fallbackURL = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(m88GeminiFallbackModelID):generateContent") {
+                        var fallback = request
+                        fallback.url = fallbackURL
+                        let fallbackRequest = fallback
+                        self.onDiagnosticLog?("Gemini 3.8 Flash HTTP 503 · Gemini 4 Hydrogen으로 한 번 전환")
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                            self?.requestGemini(fallbackRequest, canSwitchModel: false)
                         }
                         return
                     }
                     self.status = .idle
                     self.errorMessage = statusCode == 503
-                        ? "Gemini HTTP 503: 서버가 혼잡합니다. 잠시 뒤 이 사진을 다시 설명해 달라고 요청해 주세요."
+                        ? "Gemini HTTP 503: 두 모델 모두 응답하지 못했습니다. 잠시 뒤 다시 시도해 주세요."
                         : "Gemini HTTP \(statusCode): API 권한·결제·사용량을 확인해 주세요."
                 }
                 return
@@ -1760,7 +1764,7 @@ struct ContentView: View {
                 }
                 .padding()
             }
-            .navigationTitle("M88 · AI 비서")
+            .navigationTitle("M88 · AI 비서 자동")
             .onAppear {
                 lastMediaCount = ble.storedMediaFileCount
                 assistant.onDiagnosticLog = { message in
@@ -2259,7 +2263,7 @@ struct ContentView: View {
             .autocorrectionDisabled()
             .textInputAutocapitalization(.never)
 
-            Text("Gemini 4 Hydrogen · \(modelName)")
+            Text("자동: Gemini 3.8 Flash 우선 · 503일 때 Gemini 4 Hydrogen")
                 .font(.caption)
         }
         .padding()

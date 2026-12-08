@@ -2,6 +2,7 @@ import SwiftUI
 import CoreBluetooth
 import Speech
 import AVFoundation
+import AVKit
 import UIKit
 import Security
 import Foundation
@@ -1044,14 +1045,19 @@ final class AssistantManager:
     @MainActor
     private func configurePhotoPlayback() async throws {
         let session = AVAudioSession.sharedInstance()
+        if isGlassesPlaybackActive() {
+            try session.setActive(true)
+            updateRouteText()
+            if isGlassesPlaybackActive() { return }
+        }
         try session.setCategory(.playback, mode: .default, options: [.duckOthers])
         try session.setActive(true)
-        for _ in 0..<15 {
+        for _ in 0..<30 {
             updateRouteText()
             if isGlassesPlaybackActive() { return }
             try await Task.sleep(nanoseconds: 100_000_000)
         }
-        throw M88PhotoError.message("안경 스피커 출력 경로가 없습니다.")
+        throw M88PhotoError.message("‘안경 스피커 선택’에서 Headset 또는 M88을 선택하세요. 목록에 없으면 iPhone 설정 → Bluetooth에서 안경을 연결해 주세요.")
     }
 
     private func isGlassesRouteActive() -> Bool {
@@ -1121,9 +1127,9 @@ final class AssistantManager:
                     at: .immediate
                 )
 
-                self.errorMessage =
-                    "안경 오디오 연결이 바뀌어 중단했습니다. "
-                    + "iPhone 마이크로 전환하지 않습니다."
+                self.errorMessage = self.usesPhotoPlaybackRoute
+                    ? "안경 스피커 연결이 끊겼습니다. 다시 연결하면 저장된 답변을 들을 수 있습니다."
+                    : "안경 오디오 연결이 바뀌어 중단했습니다. iPhone 마이크로 전환하지 않습니다."
             }
         }
     }
@@ -1635,12 +1641,8 @@ final class AssistantManager:
             do {
                 self.usesPhotoPlaybackRoute = false
                 if photo {
-                    do {
-                        try await self.configurePhotoPlayback()
-                        self.usesPhotoPlaybackRoute = true
-                    } catch {
-                        try await self.configureGlassesAudio()
-                    }
+                    try await self.configurePhotoPlayback()
+                    self.usesPhotoPlaybackRoute = true
                 } else {
                     try await self.configureGlassesAudio()
                 }
@@ -1674,6 +1676,35 @@ final class AssistantManager:
 
 // MARK: - 화면
 
+struct M88SpeakerPicker: UIViewRepresentable {
+    let onDismiss: () -> Void
+
+    final class Coordinator: NSObject, AVRoutePickerViewDelegate {
+        var onDismiss: () -> Void
+
+        init(onDismiss: @escaping () -> Void) { self.onDismiss = onDismiss }
+
+        func routePickerViewDidEndPresentingRoutes(_ routePickerView: AVRoutePickerView) {
+            onDismiss()
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(onDismiss: onDismiss) }
+
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.tintColor = .systemBlue
+        picker.activeTintColor = .systemGreen
+        picker.delegate = context.coordinator
+        picker.accessibilityLabel = "안경 스피커 선택"
+        return picker
+    }
+
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
+        context.coordinator.onDismiss = onDismiss
+    }
+}
+
 struct ContentView: View {
     @StateObject private var ble = BLEManager()
     @StateObject private var assistant = AssistantManager()
@@ -1686,6 +1717,7 @@ struct ContentView: View {
     @State private var autoPhotoStatus = "안경 버튼 촬영을 자동 감지할 수 있습니다."
     @State private var autoPhotoTask: Task<Void, Never>?
     @State private var temporaryPhotoSSID: String?
+    @State private var postPhotoWiFiNotice = ""
 
     private let modelName = m88GeminiModelID
 
@@ -1709,7 +1741,7 @@ struct ContentView: View {
                 }
                 .padding()
             }
-            .navigationTitle("M88 · Hydrogen 셀룰러")
+            .navigationTitle("M88 · Hydrogen 스피커")
             .onAppear {
                 lastMediaCount = ble.storedMediaFileCount
                 assistant.onDiagnosticLog = { message in
@@ -1757,6 +1789,7 @@ struct ContentView: View {
                     return
                 }
                 autoPhotoPending = true
+                postPhotoWiFiNotice = ""
                 photoImport.clearPreview()
                 autoPhotoStatus = "새 파일 1개 감지 · 안경 Wi-Fi를 켜는 중…"
                 ble.log("AUTO 파일 수 \(prior) → \(count): 안경 Wi-Fi 준비 시작")
@@ -1766,12 +1799,19 @@ struct ContentView: View {
                 if !photoImport.isBusy && autoPhotoPending
                     && !status.hasPrefix("사진 한 장 저장 완료") {
                     autoPhotoStatus = "자동 가져오기에 실패했습니다: " + photoImport.status
+                    leaveTemporaryPhotoWiFi()
                     autoPhotoPending = false
                 }
             }
             .onChange(of: photoImport.photoURL) { url in
                 guard let url = url else { return }
                 if autoPhotoPending {
+                    if temporaryPhotoSSID != nil {
+                        leaveTemporaryPhotoWiFi()
+                        postPhotoWiFiNotice = "사진 전송을 마쳐 앱이 연결했던 안경 Wi-Fi를 해제했습니다."
+                    } else {
+                        postPhotoWiFiNotice = "설정에서 직접 연결한 안경 Wi-Fi는 앱이 해제할 수 없습니다. 다른 앱의 인터넷이 끊기면 안경 Wi-Fi 연결을 해제해 주세요."
+                    }
                     autoPhotoStatus = "사진 수신 완료 · Gemini는 셀룰러로 연결합니다."
                     autoPhotoPending = false
                 }
@@ -1903,11 +1943,24 @@ struct ContentView: View {
                     .frame(maxHeight: 320).accessibilityLabel("안경에서 받은 사진")
             }
             if photoImport.photoURL != nil {
+                if !postPhotoWiFiNotice.isEmpty {
+                    Text(postPhotoWiFiNotice).font(.caption).foregroundColor(.secondary)
+                }
                 Text("사진을 받으면 Gemini 4 Hydrogen에 자동으로 설명을 요청합니다.")
                     .font(.caption)
                 Text(assistant.status.rawValue).font(.caption)
                 if !assistant.answerText.isEmpty {
                     Text(assistant.answerText).textSelection(.enabled)
+                    HStack {
+                        Text("안경 스피커 선택").font(.subheadline)
+                        Spacer()
+                        M88SpeakerPicker {
+                            guard assistant.status == .idle else { return }
+                            assistant.replayPhotoAnswer()
+                        }
+                        .frame(width: 44, height: 44)
+                        .disabled(assistant.status != .idle)
+                    }
                 }
                 if !assistant.errorMessage.isEmpty {
                     Text(assistant.errorMessage)

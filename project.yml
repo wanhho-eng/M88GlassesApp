@@ -9,6 +9,10 @@ targets:
     platform: iOS
     sources:
       - path: Sources
+    entitlements:
+      path: M88GlassesApp.entitlements
+      properties:
+        com.apple.developer.networking.HotspotConfiguration: true
     info:
       path: Sources/Info.plist
       properties:

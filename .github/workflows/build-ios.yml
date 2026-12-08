@@ -2,7 +2,7 @@ name: Build Unsigned iOS IPA
 
 on:
   push:
-    branches: [ main ]
+    branches: [ "**" ]
   workflow_dispatch:
 
 jobs:
@@ -12,6 +12,12 @@ jobs:
     steps:
       - name: 1. 코드 가져오기
         uses: actions/checkout@v4
+
+      - name: 사진 전송 프로토콜 검증
+        run: |
+          node --check Tests/mock_m88_ftp.cjs
+          swiftc -swift-version 5 -parse-as-library Sources/M88PhotoImport.swift Tests/PhotoTransferChecks.swift -o "$RUNNER_TEMP/m88-photo-checks"
+          "$RUNNER_TEMP/m88-photo-checks"
 
       - name: 2. XcodeGen 설치 및 프로젝트 생성
         run: |
